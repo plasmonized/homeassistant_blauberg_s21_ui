@@ -8,7 +8,10 @@ interface WriteContext {
 }
 const writeContext = new AsyncLocalStorage<WriteContext>();
 export function withModbusWriteContext<T>(context: WriteContext, fn: () => Promise<T>): Promise<T> {
-  return writeContext.run({ ...writeContext.getStore(), ...context }, fn);
+  const merged: WriteContext = { ...writeContext.getStore() };
+  if (context.allowed !== undefined) merged.allowed = context.allowed;
+  if (context.afterWrite !== undefined) merged.afterWrite = context.afterWrite;
+  return writeContext.run(merged, fn);
 }
 
 // Simple in-memory client cache

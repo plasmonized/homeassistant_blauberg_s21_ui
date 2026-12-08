@@ -1,6 +1,12 @@
 import { compatibleExternal, compatibleInternal, resolveBaseSensor, type Measurement } from "./base-sensors";
 import type { BaseProfileReading, InsertBaseProfileReading } from "@shared/schema";
 import type { BaseProfileReferenceSettings } from "@shared/base-profile-history";
+import {
+  S21_MANUAL_SPEED_MODE,
+  isFanStageRegister,
+  isManualFanPercentRegister,
+  isSupplyFanPercentRegister,
+} from "@shared/fan-speed";
 import { baseParametersSchema } from "./base-profile";
 
 export function currentBaseReferenceSettings(parameters: unknown): BaseProfileReferenceSettings {
@@ -13,6 +19,7 @@ export function currentBaseReferenceSettings(parameters: unknown): BaseProfileRe
     humidityControlEnabled: p.humidityControlEnabled,
     humiditySetpoint: p.humiditySetpoint,
     humidityBoostThreshold: p.humidityBoostThreshold,
+    fanControlMode: p.fanControlMode,
   };
 }
 
@@ -41,18 +48,30 @@ export function createBaseHistoryReading(
   const parameters = profile.parameters || {};
   const measurement = (type: Measurement) =>
     resolveBaseSensor(type, parameters.sensorSources?.[type], registers, externals, maxAgeMs, now);
-  const fan = actualRegisters.find(r => r.isWritable && r.tags?.includes("fan"));
+  const fan = actualRegisters.find(r => isFanStageRegister(r) && r.isWritable)
+    ?? actualRegisters.find(r => r.isWritable && r.tags?.includes("fan"));
+  const manualFan = actualRegisters.find(isManualFanPercentRegister);
+  const supplyFan = actualRegisters.find(isSupplyFanPercentRegister);
   const power = actualRegisters.find(r => r.isWritable && r.tags?.includes("power"));
   const fresh = (r: any) => r?.updatedAt && Number.isFinite(new Date(r.updatedAt).getTime()) &&
     now - new Date(r.updatedAt).getTime() >= -60_000 && now - new Date(r.updatedAt).getTime() <= maxAgeMs;
   const fanValue = fan?.lastValue == null || String(fan.lastValue).trim() === "" ? NaN : Number(fan.lastValue);
   const powerOff = fresh(power) && ["0", "false"].includes(String(power.lastValue).toLowerCase());
+  let recordedFan: number | null = null;
+  if (standby || powerOff) {
+    recordedFan = 0;
+  } else if (fresh(fan) && fanValue === S21_MANUAL_SPEED_MODE) {
+    const pctSource = fresh(manualFan) ? manualFan : fresh(supplyFan) ? supplyFan : null;
+    const pctVal = pctSource?.lastValue == null || String(pctSource.lastValue).trim() === "" ? NaN : Number(pctSource.lastValue);
+    recordedFan = Number.isInteger(pctVal) && pctVal >= 1 && pctVal <= 100 ? pctVal : null;
+  } else if (fresh(fan) && Number.isInteger(fanValue) && fanValue >= 1 && fanValue <= 3) {
+    recordedFan = fanValue;
+  }
   return {
     deviceId, profileId: profile.id, recordedAt: new Date(now),
     indoorTemp: measurement("indoor_temp"), outdoorTemp: measurement("outdoor_temp"),
     co2: measurement("co2"), humidity: measurement("humidity"),
-    fanSpeed: standby || powerOff ? 0
-      : fresh(fan) && Number.isInteger(fanValue) && fanValue >= 1 && fanValue <= 3 ? fanValue : null,
+    fanSpeed: recordedFan,
     sensorSources: describeBaseSources(parameters, registers, externals),
   };
 }

@@ -1,12 +1,15 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
+import { S21_MANUAL_SPEED_MODE, formatFanValue, type FanControlMode } from "../../shared/fan-speed";
 import type { ManualOverrideStatus } from "../../shared/manual-override";
 
 const savedSchema = z.object({
   durationMinutes: z.number().int().min(1).max(240).default(30),
   manualUntil: z.number().finite().nullable().default(null),
   manualStage: z.number().int().min(1).max(3).nullable().default(null),
+  manualMode: z.enum(["stages", "percent"]).default("stages"),
+  manualPercent: z.number().int().min(1).max(100).nullable().default(null),
   source: z.enum(["app", "mqtt", "console"]).nullable().default(null),
   appBoostUntil: z.number().finite().nullable().default(null),
   returnPending: z.boolean().default(false),
@@ -22,6 +25,8 @@ const sourceNames = { app: "App", mqtt: "Home Assistant / MQTT", console: "Gerä
 const deadline = (until: number) => new Date(until).toLocaleString("de-DE");
 type State = Saved & {
   lastFan: number | null;
+  lastFanMode: FanControlMode | null;
+  lastFanPercent: number | null;
   boostActive: boolean;
   boostObservedAt: number | null;
   ruleBoost: boolean;
@@ -29,6 +34,12 @@ type State = Saved & {
   revision: number;
   suppressNextFan: boolean;
 };
+
+function describeManualTarget(mode: FanControlMode, stage: number | null, percent: number | null): string {
+  if (mode === "percent" && percent !== null) return formatFanValue(percent, "percent");
+  if (stage !== null) return formatFanValue(stage, "stages");
+  return "unbekannt";
+}
 
 // State is per device. Persist the manual deadline, not a fresh 30 minutes on restart.
 export class ManualOverrideController {
@@ -45,54 +56,95 @@ export class ManualOverrideController {
   private state(id: number) {
     let state = this.states.get(id);
     if (!state) {
-      state = { ...savedSchema.parse({}), lastFan: null, boostActive: false,
-        boostObservedAt: null, ruleBoost: false, ruleSource: null,
-        revision: 0, suppressNextFan: false };
+      state = {
+        ...savedSchema.parse({}),
+        lastFan: null,
+        lastFanMode: null,
+        lastFanPercent: null,
+        boostActive: false,
+        boostObservedAt: null,
+        ruleBoost: false,
+        ruleSource: null,
+        revision: 0,
+        suppressNextFan: false,
+      };
       this.states.set(id, state);
     }
     return state;
   }
   restore(id: number, saved: unknown) { Object.assign(this.state(id), savedSchema.parse(saved)); }
   private async persist(id: number) {
-    const { durationMinutes, manualUntil, manualStage, source, appBoostUntil, returnPending } = this.state(id);
-    await this.save(id, { durationMinutes, manualUntil, manualStage, source, appBoostUntil, returnPending });
+    const { durationMinutes, manualUntil, manualStage, manualMode, manualPercent, source, appBoostUntil, returnPending } = this.state(id);
+    await this.save(id, { durationMinutes, manualUntil, manualStage, manualMode, manualPercent, source, appBoostUntil, returnPending });
   }
   status(id: number, now = Date.now()): ManualOverrideStatus {
     const s = this.state(id);
     const manualUntil = s.manualUntil !== null && s.manualUntil > now ? s.manualUntil : null;
     const appBoost = s.appBoostUntil !== null && s.appBoostUntil > now;
     const boost = s.boostActive || appBoost || s.ruleBoost;
-    return { durationMinutes: s.durationMinutes, manualUntil,
-      manualStage: manualUntil ? s.manualStage : null,
-      source: manualUntil ? s.source : null, boost, boostObservedAt: s.boostObservedAt,
+    return {
+      durationMinutes: s.durationMinutes,
+      manualUntil,
+      manualStage: manualUntil && s.manualMode === "stages" ? s.manualStage : null,
+      manualMode: manualUntil ? s.manualMode : "stages",
+      manualPercent: manualUntil && s.manualMode === "percent" ? s.manualPercent : null,
+      source: manualUntil ? s.source : null,
+      boost,
+      boostObservedAt: s.boostObservedAt,
       boostSource: s.boostActive ? "hardware" : s.ruleBoost ? "rule" : appBoost ? "app" : null,
       boostUntil: appBoost ? s.appBoostUntil : null,
-      active: boost || manualUntil !== null };
+      active: boost || manualUntil !== null,
+    };
   }
   revision(id: number) { return this.state(id).revision; }
   async configure(id: number, minutes: number) {
     this.state(id).durationMinutes = savedSchema.shape.durationMinutes.parse(minutes);
     await this.persist(id);
   }
-  async manual(id: number, stage: number, source: Saved["source"], now = Date.now()) {
-    if (![1, 2, 3].includes(stage)) throw new Error("Ungültige Lüfterstufe");
+  async manual(
+    id: number,
+    value: number,
+    source: Saved["source"],
+    now = Date.now(),
+    mode: FanControlMode = "stages",
+  ) {
+    if (mode === "stages") {
+      if (![1, 2, 3].includes(value)) throw new Error("Ungültige Lüfterstufe");
+    } else {
+      if (!Number.isInteger(value) || value < 1 || value > 100) throw new Error("Ungültige Lüfterleistung (%)");
+    }
     await this.expire(id, now);
     const s = this.state(id);
     const renewed = s.manualUntil !== null;
     s.revision++;
-    s.lastFan = stage;
-    s.manualStage = stage;
+    s.lastFanMode = mode;
+    if (mode === "stages") {
+      s.lastFan = value;
+      s.manualStage = value;
+      s.manualPercent = null;
+    } else {
+      s.lastFanPercent = value;
+      s.manualStage = null;
+      s.manualPercent = value;
+    }
+    s.manualMode = mode;
     s.manualUntil = now + s.durationMinutes * 60_000;
     s.source = source;
     s.returnPending = true;
     await this.persist(id);
+    const targetLabel = describeManualTarget(mode, s.manualStage, s.manualPercent);
     await this.event(id, "manual_override", renewed ? "Manueller Vorrang verlängert" : "Manueller Vorrang begonnen",
-      `Quelle: ${source ? sourceNames[source] : "Unbekannt"}. Stufe ${stage}; Vorrang bis ${deadline(s.manualUntil)} (${s.durationMinutes} Min.).${this.status(id, now).boost ? " Boost hat weiterhin Vorrang." : ""}`, now);
+      `Quelle: ${source ? sourceNames[source] : "Unbekannt"}. ${targetLabel}; Vorrang bis ${deadline(s.manualUntil)} (${s.durationMinutes} Min.).${this.status(id, now).boost ? " Boost hat weiterhin Vorrang." : ""}`, now);
   }
   // Call only after a successful OWN write, never on an intended/failed command.
-  ownFan(id: number, stage: number) {
+  ownFan(id: number, value: number, mode: FanControlMode = "stages") {
     const s = this.state(id);
-    s.lastFan = stage;
+    s.lastFanMode = mode;
+    if (mode === "percent") {
+      s.lastFanPercent = value;
+    } else {
+      s.lastFan = value;
+    }
     s.revision++;
   }
   async ruleBoost(id: number, wanted: boolean, rules = "Automationsregel", now = Date.now(),
@@ -120,6 +172,7 @@ export class ManualOverrideController {
     const renewed = s.appBoostUntil !== null;
     s.appBoostUntil = now + s.durationMinutes * 60_000;
     s.lastFan = 3;
+    s.lastFanMode = "stages";
     s.revision++;
     s.returnPending = true;
     await this.persist(id);
@@ -138,8 +191,9 @@ export class ManualOverrideController {
   }
   private remainingPriority(id: number, now: number) {
     const status = this.status(id, now);
+    const targetLabel = describeManualTarget(status.manualMode ?? "stages", status.manualStage, status.manualPercent ?? null);
     return status.boost ? " Ein anderer Boost bleibt aktiv."
-      : status.manualUntil ? ` Manueller Vorrang für Stufe ${status.manualStage} bleibt bis ${deadline(status.manualUntil)} aktiv.`
+      : status.manualUntil ? ` Manueller Vorrang für ${targetLabel} bleibt bis ${deadline(status.manualUntil)} aktiv.`
       : " Automatik-Rückkehr steht aus.";
   }
   // Explicit lifecycle processing: reading status never writes logs or renews a timer.
@@ -148,14 +202,16 @@ export class ManualOverrideController {
     if (s.manualUntil !== null && s.manualUntil <= now) {
       const until = s.manualUntil;
       const source = s.source;
-      const stage = s.manualStage;
+      const targetLabel = describeManualTarget(s.manualMode, s.manualStage, s.manualPercent);
       s.manualUntil = null;
       s.manualStage = null;
+      s.manualPercent = null;
+      s.manualMode = "stages";
       s.source = null;
       s.returnPending = true;
       await this.persist(id);
       await this.event(id, "manual_override", "Manueller Vorrang abgelaufen",
-        `Quelle: ${source ? sourceNames[source] : "Unbekannt"}. Vorrang für Stufe ${stage} abgelaufen.${this.remainingPriority(id, now)}`, until);
+        `Quelle: ${source ? sourceNames[source] : "Unbekannt"}. Vorrang für ${targetLabel} abgelaufen.${this.remainingPriority(id, now)}`, until);
     }
     if (s.appBoostUntil !== null && s.appBoostUntil <= now) {
       const until = s.appBoostUntil;
@@ -192,32 +248,63 @@ export class ManualOverrideController {
       }
       return;
     }
-    if (name !== "Fan Speed") return;
-    const stage = Number(value);
-    if (![1, 2, 3].includes(stage)) return;
-    const previous = s.lastFan;
-    s.lastFan = stage;
-    if (this.status(id, now).boost) {
-      s.suppressNextFan = true;
+    if (name === "Fan Speed") {
+      const raw = Number(value);
+      if (raw === S21_MANUAL_SPEED_MODE) {
+        s.lastFanMode = "percent";
+        return;
+      }
+      if (![1, 2, 3].includes(raw)) return;
+      const previousMode = s.lastFanMode;
+      const previous = s.lastFan;
+      s.lastFanMode = "stages";
+      s.lastFan = raw;
+      if (this.status(id, now).boost) {
+        s.suppressNextFan = true;
+        return;
+      }
+      if (s.suppressNextFan) { s.suppressNextFan = false; return; }
+      // First live sample is a baseline, not proof of a manual intervention.
+      if ((previous !== null && previous !== raw) || previousMode === "percent") {
+        await this.manual(id, raw, "console", now, "stages");
+      }
       return;
     }
-    if (s.suppressNextFan) { s.suppressNextFan = false; return; }
-    // First live sample is a baseline, not proof of a manual intervention.
-    if (previous !== null && previous !== stage) await this.manual(id, stage, "console", now);
+    if (name === "Manual Fan Speed") {
+      const pct = Number(value);
+      if (!Number.isInteger(pct) || pct < 1 || pct > 100) return;
+      if (s.lastFanMode !== "percent") {
+        // Keep baseline updated when in stages mode without triggering an override.
+        s.lastFanPercent = pct;
+        return;
+      }
+      const previous = s.lastFanPercent;
+      s.lastFanPercent = pct;
+      if (this.status(id, now).boost) {
+        s.suppressNextFan = true;
+        return;
+      }
+      if (s.suppressNextFan) { s.suppressNextFan = false; return; }
+      if (previous !== null && previous !== pct) {
+        await this.manual(id, pct, "console", now, "percent");
+      }
+    }
   }
   async resume(id: number, now = Date.now()) {
     await this.expire(id, now);
     const s = this.state(id);
     const hadManual = s.manualUntil !== null;
     const source = s.source;
-    const stage = s.manualStage;
+    const targetLabel = describeManualTarget(s.manualMode, s.manualStage, s.manualPercent);
     s.manualUntil = null;
     s.manualStage = null;
+    s.manualPercent = null;
+    s.manualMode = "stages";
     s.source = null;
     s.revision++;
     await this.persist(id);
     if (hadManual) await this.event(id, "manual_override", "Manueller Vorrang beendet",
-      `Quelle: App („Automatik fortsetzen“). Bisheriger Vorrang: ${source ? sourceNames[source] : "Unbekannt"}, Stufe ${stage}.${this.remainingPriority(id, now)}`, now);
+      `Quelle: App („Automatik fortsetzen“). Bisheriger Vorrang: ${source ? sourceNames[source] : "Unbekannt"}, ${targetLabel}.${this.remainingPriority(id, now)}`, now);
   }
 }
 

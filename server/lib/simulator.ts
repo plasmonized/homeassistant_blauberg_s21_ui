@@ -13,8 +13,14 @@ const REG_INPUT_END = 100;
 function initHoldingBuffer(): Buffer {
   const buf = Buffer.alloc(REG_HOLDING_END * 2);
   // jsmodbus server uses 0-based addressing: buffer offset = address * 2
-  // Fan Speed HR_SPEED_MODE (addr 2) = 2 (Stufe 2)
+  // Fan Speed HR_SPEED_MODE (addr 2) = 2 (Stufe 2; 255 = manueller Prozentmodus)
   buf.writeUInt16BE(2, 4);
+  // Min Fan Speed HR_MinSPEED (addr 3) = 30 %
+  buf.writeUInt16BE(30, 6);
+  // Max Fan Speed HR_MaxSPEED (addr 4) = 100 %
+  buf.writeUInt16BE(100, 8);
+  // Manual Fan Speed HR_ManualSPEED (addr 17) = 50 %
+  buf.writeUInt16BE(50, 34);
   // Operation Mode HR_OPERATION_MODE (addr 43) = 3 (Auto)
   buf.writeUInt16BE(3, 86);
   // Temperature Setpoint HR_SetTEMP (addr 44) = 23°C
@@ -43,6 +49,9 @@ function initInputBuffer(): Buffer {
   buf.writeUInt16BE(420, 24);
   // Bypass Status IR_StatusBpsRotor (addr 51) = 80% open (device's own Auto logic)
   buf.writeUInt16BE(80, 102);
+  // Supply / Extract Fan Speed (addr 52 / 53) = 60%
+  buf.writeUInt16BE(60, 104);
+  buf.writeUInt16BE(60, 106);
   // Filter Status IR_StateFILTER (addr 31) = 0 (Sauber)
   buf.writeUInt16BE(0, 62);
   return buf;

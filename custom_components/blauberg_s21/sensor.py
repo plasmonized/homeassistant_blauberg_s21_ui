@@ -21,6 +21,10 @@ async def async_setup_entry(
         BlaubergSensor("Humidity", PERCENTAGE, 10, SensorDeviceClass.HUMIDITY),
         BlaubergSensor("CO2 Level", CONCENTRATION_PARTS_PER_MILLION, 12, SensorDeviceClass.CO2),
         BlaubergSensor("Bypass Status", PERCENTAGE, 51, None),
+        BlaubergSensor("Min Fan Speed", PERCENTAGE, 3, None),
+        BlaubergSensor("Max Fan Speed", PERCENTAGE, 4, None),
+        BlaubergSensor("Supply Fan Speed", PERCENTAGE, 52, None),
+        BlaubergSensor("Extract Fan Speed", PERCENTAGE, 53, None),
         BlaubergSensor("Filter Status", None, 31, None),
     ]
     async_add_entities(sensors)

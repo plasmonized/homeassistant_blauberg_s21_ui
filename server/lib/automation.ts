@@ -6,7 +6,17 @@ import { getModbusClient, closeConnection, withModbusWriteContext } from "./modb
 import { manualOverrides } from "./manual-override";
 import { pollDeviceRegisters } from "./poll";
 import { getHomeAssistantState } from "./ha-client";
-import { effectiveProfiles, runBaseProfile, type AirDemand } from "./base-profile";
+import { effectiveProfiles, runBaseProfile, mapDemandTierToOutput, baseParametersSchema, type AirDemand } from "./base-profile";
+import {
+  S21_MANUAL_SPEED_MODE,
+  clampFanPercent,
+  formatFanValue,
+  getFanPercentBounds,
+  isFanStageRegister,
+  isManualFanPercentRegister,
+  type FanControlMode,
+} from "@shared/fan-speed";
+import { writeFanPercent, writeFanStage } from "./fan-control";
 import { resolveBaseSensor } from "./base-sensors";
 import { createBaseHistoryReading } from "./base-profile-history";
 import { connectMqtt, isMqttConnected } from "./mqtt-client";
@@ -34,7 +44,7 @@ const PARTIAL_FAIL_THRESHOLD = 3;
 // In-memory record of the last executed action per control profile.
 // Used to enforce hold-time (Mindesthaltedauer) and skip redundant writes.
 // Keyed by profile ID.
-const profileLastAction = new Map<number, { value: number; ts: number }>();
+const profileLastAction = new Map<number, { value: number; unit?: FanControlMode; ts: number }>();
 const baseAirDemand = new Map<number, AirDemand>();
 
 // Tracks which devices are currently in Hitzeschutz standby.
@@ -304,7 +314,7 @@ async function executeRuleAction(
     let targetReg: any;
     switch (rule.actionType) {
       case "fan_speed":
-        targetReg = registers.find((r) => r.name.includes("Fan Speed"));
+        targetReg = registers.find(isFanStageRegister);
         break;
       case "bypass":
         targetReg = registers.find((r) => r.name.includes("Bypass"));
@@ -583,7 +593,7 @@ export async function runAutomationCycle() {
           : "Boost-Anforderung durch Regelbedingung, Zeitfenster oder Deaktivierung beendet.");
       const override = manualOverrides.status(device.id);
       if (override.boost && override.boostSource !== "hardware") {
-        const fan = registers.find(r => r.name === "Fan Speed");
+        const fan = registers.find(isFanStageRegister);
         const power = registers.find(r => (r.tags ?? []).includes("power") && r.type === "coil");
         if (Number(fan?.lastValue) !== 3 || hitzeschutzStandby.get(device.id)
           || ["0", "false"].includes(String(power?.lastValue))) {
@@ -593,27 +603,47 @@ export async function runAutomationCycle() {
               return current.boost && current.boostSource !== "hardware";
             },
           }, () => executeControlAction(device.id, {
-            actionType: "fan_speed", value: 3, reason: "Software-Boost",
+            actionType: "fan_speed", value: 3, fanUnit: "stages", reason: "Software-Boost",
           }));
           if (!boosted.success) console.error(`[Boost] Device ${device.id}: ${boosted.message}`);
         }
       }
-      if (hasBaseProfile && !override.boost && override.manualUntil && override.manualStage !== null) {
-        const fan = registers.find(r => r.name === "Fan Speed");
+      if (hasBaseProfile && !override.boost && override.manualUntil) {
+        const fan = registers.find(isFanStageRegister);
+        const manualFan = registers.find(isManualFanPercentRegister);
         const power = registers.find(r => r.type === "coil" && (r.tags ?? []).includes("power"));
-        if (Number(fan?.lastValue) !== override.manualStage || hitzeschutzStandby.get(device.id)
-          || ["0", "false"].includes(String(power?.lastValue))) {
+        const powerOff = hitzeschutzStandby.get(device.id) || ["0", "false"].includes(String(power?.lastValue));
+        if (override.manualMode === "percent" && override.manualPercent != null) {
+          const manualPercent = override.manualPercent;
+          const drifted = Number(fan?.lastValue) !== S21_MANUAL_SPEED_MODE
+            || Number(manualFan?.lastValue) !== manualPercent
+            || powerOff;
+          if (drifted) {
+            const restored = await withModbusWriteContext({
+              allowed: () => {
+                const current = manualOverrides.status(device.id);
+                return !current.boost && current.manualMode === "percent" && current.manualPercent === manualPercent;
+              },
+            }, () => executeControlAction(device.id, {
+              actionType: "fan_speed", value: manualPercent, fanUnit: "percent",
+              reason: "Manuelle Lüfterleistung nach Boost wiederherstellen",
+            }));
+            if (!restored.success) console.error(`[Manual] Device ${device.id}: ${restored.message}`);
+          }
+        } else if (override.manualStage !== null) {
           const manualStage = override.manualStage;
-          const restored = await withModbusWriteContext({
-            allowed: () => {
-              const current = manualOverrides.status(device.id);
-              return !current.boost && current.manualStage === manualStage;
-            },
-          }, () => executeControlAction(device.id, {
-            actionType: "fan_speed", value: manualStage,
-            reason: "Manuelle Stufe nach Boost wiederherstellen",
-          }));
-          if (!restored.success) console.error(`[Manual] Device ${device.id}: ${restored.message}`);
+          if (Number(fan?.lastValue) !== manualStage || powerOff) {
+            const restored = await withModbusWriteContext({
+              allowed: () => {
+                const current = manualOverrides.status(device.id);
+                return !current.boost && current.manualStage === manualStage;
+              },
+            }, () => executeControlAction(device.id, {
+              actionType: "fan_speed", value: manualStage, fanUnit: "stages",
+              reason: "Manuelle Stufe nach Boost wiederherstellen",
+            }));
+            if (!restored.success) console.error(`[Manual] Device ${device.id}: ${restored.message}`);
+          }
         }
       }
       for (const profile of selectedProfiles) {
@@ -624,8 +654,11 @@ export async function runAutomationCycle() {
         const decision = latestControlDecision(device.id, selectedProfiles.map(p => p.id));
         if (profile.schemaType === "base_profile" && decision?.profileId === profile.id
           && Date.parse(decision.evaluatedAt) >= evaluatedAfter && decision.outcome !== "failed") {
+          const outputLabel = decision.actionType === "standby"
+            ? "Standby"
+            : formatFanValue(decision.effectiveValue ?? decision.requestedValue, decision.fanUnit ?? "stages");
           await manualOverrides.automationReturned(device.id, profile.name,
-            `${decision.actionType === "standby" ? "Standby" : `Stufe ${decision.effectiveValue}`} bestätigt. ${decision.reason}`);
+            `${outputLabel} bestätigt. ${decision.reason}`);
         }
       }
 
@@ -670,14 +703,17 @@ async function seedProfileLastActionFromDb(): Promise<void> {
         if (profileLastAction.has(profile.id)) continue;
         const lastLog = await storage.getLastSuccessfulControlAction(profile.id);
         if (!lastLog || !lastLog.actionTaken || !lastLog.timestamp) continue;
-        const match = lastLog.actionTaken.match(/=(\d+(?:\.\d+)?)$/);
+        const match = lastLog.actionTaken.match(/=(\d+(?:\.\d+)?)(%)?$/);
         if (!match) continue;
         const value = Number(match[1]);
+        const unit: FanControlMode = match[2] === "%" || (lastLog.actionTaken.startsWith("fan_speed=") && value > 3)
+          ? "percent"
+          : "stages";
         const ts = new Date(lastLog.timestamp).getTime();
         if (!isNaN(value) && !isNaN(ts)) {
-          profileLastAction.set(profile.id, { value, ts });
+          profileLastAction.set(profile.id, { value, unit, ts });
           const ageMin = Math.round((Date.now() - ts) / 60_000);
-          console.log(`[Automation] Hold-time restored for profile ${profile.id}: value=${value}, age=${ageMin}min`);
+          console.log(`[Automation] Hold-time restored for profile ${profile.id}: value=${value}${unit === "percent" ? "%" : ""}, age=${ageMin}min`);
         }
       }
     }
@@ -807,7 +843,12 @@ async function evaluateControlProfile(
         const evaluated = await runBaseProfile(profile.id, deviceId, params, indoorTemp, outdoorTemp, co2, humidity, baseAirDemand.get(profile.id));
         result = evaluated.result;
         baseAirDemand.set(profile.id, evaluated.demand);
-        airQualityIncrease = Math.max(evaluated.demand.co2, evaluated.demand.humidity) > (profileLastAction.get(profile.id)?.value ?? 0);
+        const parsedBase = baseParametersSchema.parse(params);
+        const airTarget = mapDemandTierToOutput(Math.max(evaluated.demand.co2, evaluated.demand.humidity), parsedBase);
+        const lastAction = profileLastAction.get(profile.id);
+        const lastComparable = lastAction && (lastAction.unit ?? "stages") === (result.fanUnit ?? "stages")
+          ? lastAction.value : 0;
+        airQualityIncrease = airTarget > lastComparable;
         if (result.reason.includes("WARNUNG:")) console.warn(`[Control] ${result.reason}`);
         break;
       }
@@ -861,9 +902,19 @@ async function evaluateControlProfile(
     );
 
     if (result) {
+      const fanUnit: FanControlMode = result.fanUnit ?? "stages";
+      if (result.actionType === "fan_speed" && fanUnit === "percent") {
+        const bounds = getFanPercentBounds(registers);
+        const clamped = clampFanPercent(result.value, bounds);
+        if (clamped !== result.value) {
+          result = { ...result, value: clamped };
+        }
+      }
       const requestedValue = result.value;
       const holdMs = Math.max(0, (Number(params?.holdMinutes ?? 5)) * 60_000);
       const last = profileLastAction.get(profile.id);
+      const lastUnit: FanControlMode = last?.unit ?? "stages";
+      const sameUnit = last !== undefined && lastUnit === fanUnit;
       const now = Date.now();
 
       // Hysteresis deadband: if the measured value is within ±hysteresis of
@@ -873,7 +924,7 @@ async function evaluateControlProfile(
       let hysteresisSkip = false;
       let hysteresisMeasured: number | null = null;
       let hysteresisSetpoint: number | null = null;
-      if (hysteresis > 0 && last !== undefined) {
+      if (hysteresis > 0 && last !== undefined && sameUnit) {
         switch (controlType) {
           case "temperature_control":
             hysteresisMeasured = indoorTemp; hysteresisSetpoint = Number(params?.setpoint ?? 0); break;
@@ -895,8 +946,10 @@ async function evaluateControlProfile(
       // action (boost rule, manual HA override, MQTT command) has changed the
       // actual fan speed since the automation last wrote, we must correct it
       // — even when the automation's own desired value hasn't moved.
+      const fanStageReg = (registers as any[]).find(isFanStageRegister);
+      const manualFanReg = (registers as any[]).find(isManualFanPercentRegister);
       const actionReg = result.actionType === "fan_speed"
-        ? (registers as any[]).find((r: any) => r.name.includes("Fan Speed"))
+        ? (fanUnit === "percent" ? manualFanReg : fanStageReg)
         : result.actionType === "mode"
         ? (registers as any[]).find((r: any) => r.name.includes("Operation Mode"))
         : result.actionType === "standby"
@@ -904,6 +957,9 @@ async function evaluateControlProfile(
         : null;
       const deviceActualValue = actionReg?.lastValue !== undefined && actionReg.lastValue !== null
         ? Number(actionReg.lastValue)
+        : undefined;
+      const stageRegValue = fanStageReg?.lastValue !== undefined && fanStageReg.lastValue !== null
+        ? Number(fanStageReg.lastValue)
         : undefined;
 
       // When a fan_speed action is required, also check whether the power coil
@@ -942,7 +998,11 @@ async function evaluateControlProfile(
       // Device has drifted from what automation last wrote → must re-write.
       // A powered-off unit needing fan_speed also counts as drift so that the
       // wake-up coil write bypasses the redundancy guard and hold-time.
+      const fanModeDrifted =
+        result.actionType === "fan_speed" && fanUnit === "percent"
+        && stageRegValue !== undefined && stageRegValue !== S21_MANUAL_SPEED_MODE;
       const deviceDrifted =
+        fanModeDrifted ||
         (deviceActualValue !== undefined && deviceActualValue !== result.value) ||
         unitCurrentlyOff;
 
@@ -956,13 +1016,14 @@ async function evaluateControlProfile(
         recordControlDecision({
           deviceId, profileId: profile.id, profileName: profile.name,
           actionType: observedResult.actionType, requestedValue, effectiveValue,
+          fanUnit: observedResult.actionType === "fan_speed" ? fanUnit : undefined,
           reason: observedResult.reason, outcome, detail,
         });
       };
 
-      if (last !== undefined && result.value === last.value && !deviceDrifted) {
+      if (sameUnit && result.value === last!.value && !deviceDrifted) {
         observe("unchanged", result.value, hysteresisSkip
-          ? `Hysterese aktiv – Stufe ${last.value} wird beibehalten.` : null);
+          ? `Hysterese aktiv – ${formatFanValue(last!.value, fanUnit)} wird beibehalten.` : null);
         if (hysteresisSkip && hysteresisMeasured !== null && hysteresisSetpoint !== null) {
           await storage.createControlLog({
             profileId: profile.id,
@@ -972,7 +1033,7 @@ async function evaluateControlProfile(
             setpointValue: params?.setpoint || 0,
             actionTaken: `${result.actionType}=〜`,
             success: true,
-            message: `Hysterese aktiv – Messwert ${hysteresisMeasured.toFixed(1)} liegt innerhalb ±${hysteresis} des Sollwerts ${hysteresisSetpoint} (Stufe ${last.value} beibehalten)`,
+            message: `Hysterese aktiv – Messwert ${hysteresisMeasured.toFixed(1)} liegt innerhalb ±${hysteresis} des Sollwerts ${hysteresisSetpoint} (${formatFanValue(last!.value, fanUnit)} beibehalten)`,
           });
         }
         return;
@@ -982,7 +1043,7 @@ async function evaluateControlProfile(
       // device immediately (don't let a boost/manual override persist forever).
       // If there's no drift, the normal hold-time logic below applies.
       if (deviceDrifted) {
-        console.log(`[Automation] Profile ${profile.id}: device drifted to ${deviceActualValue}, automation wants ${result.value} – correcting`);
+        console.log(`[Automation] Profile ${profile.id}: device drifted to ${deviceActualValue} (mode=${stageRegValue}), automation wants ${result.value}${fanUnit === "percent" ? "%" : ""} – correcting`);
       }
 
       // Hold-time (Mindesthaltedauer): after any fan-speed change, discard
@@ -996,10 +1057,10 @@ async function evaluateControlProfile(
       const isStandbyTransition =
         result.actionType === "standby" ||            // entering standby
         (last !== undefined && last.value === 0 && result.actionType === "fan_speed"); // waking up
-      if (!deviceDrifted && !isStandbyTransition && !airQualityIncrease && last !== undefined && holdMs > 0 && (now - last.ts) < holdMs) {
-        const remainingMin = Math.ceil((holdMs - (now - last.ts)) / 60_000);
-        observe("held", last.value,
-          `Haltezeit aktiv – noch ${remainingMin} Min.; Stufe ${last.value} bleibt, Stufe ${result.value} angefordert.`);
+      if (!deviceDrifted && !isStandbyTransition && !airQualityIncrease && sameUnit && holdMs > 0 && (now - last!.ts) < holdMs) {
+        const remainingMin = Math.ceil((holdMs - (now - last!.ts)) / 60_000);
+        observe("held", last!.value,
+          `Haltezeit aktiv – noch ${remainingMin} Min.; ${formatFanValue(last!.value, fanUnit)} bleibt, ${formatFanValue(result.value, fanUnit)} angefordert.`);
         await storage.createControlLog({
           profileId: profile.id,
           deviceId: deviceId,
@@ -1008,7 +1069,7 @@ async function evaluateControlProfile(
           setpointValue: params?.roomSetpoint ?? params?.setpoint ?? 0,
           actionTaken: `${result.actionType}=⏸`,
           success: true,
-          message: `Haltezeit aktiv – noch ${remainingMin} Min. bis nächste Änderung (Stufe ${last.value} → ${result.value} angefordert)`,
+          message: `Haltezeit aktiv – noch ${remainingMin} Min. bis nächste Änderung (${formatFanValue(last!.value, fanUnit)} → ${formatFanValue(result.value, fanUnit)} angefordert)`,
         });
         return;
       }
@@ -1027,7 +1088,7 @@ async function evaluateControlProfile(
       // should retry the same change on the very next cycle instead of
       // being locked out for holdMinutes after a transient Modbus error.
       if (actionResult.success) {
-        profileLastAction.set(profile.id, { value: result.value, ts: now });
+        profileLastAction.set(profile.id, { value: result.value, unit: fanUnit, ts: now });
       }
 
       // Log control action
@@ -1037,7 +1098,7 @@ async function evaluateControlProfile(
         controlType: controlType,
         measuredValue: result.actionType === "fan_speed" ? (indoorTemp ?? 0) : (outdoorTemp ?? 0),
         setpointValue: params?.roomSetpoint ?? params?.setpoint ?? 0,
-        actionTaken: `${result.actionType}=${result.value}`,
+        actionTaken: `${result.actionType}=${result.value}${result.actionType === "fan_speed" && fanUnit === "percent" ? "%" : ""}`,
         success: actionResult.success,
         message: `${result.reason} → ${actionResult.message}`,
       });
@@ -1119,15 +1180,19 @@ async function executeControlAction(
         messages.push("Anlage eingeschaltet (Hitzeschutz beendet)");
       }
 
-      const fanReg = registers.find((r) => r.name.includes("Fan Speed"));
-      if (fanReg) {
-        // Safety clamp: fan speed must stay within the valid 1–3 hardware range.
-        const fanValue = Math.max(1, Math.min(3, Math.round(result.value)));
-        await withModbusWriteContext({
-          afterWrite: () => manualOverrides.ownFan(deviceId, fanValue),
-        }, () => client.writeSingleRegister(fanReg.address, fanValue));
-        await storage.updateRegisterValue(fanReg.id, fanValue);
-        messages.push(`Lüfterstufe: ${fanValue}`);
+      if (result.fanUnit === "percent") {
+        const { percent } = await writeFanPercent(client, deviceId, registers, result.value, {
+          afterWrite: (pct) => manualOverrides.ownFan(deviceId, pct, "percent"),
+        });
+        messages.push(`Lüfterleistung: ${percent} %`);
+      } else {
+        const fanReg = registers.find(isFanStageRegister);
+        if (fanReg) {
+          const { stage } = await writeFanStage(client, deviceId, registers, result.value, {
+            afterWrite: (st) => manualOverrides.ownFan(deviceId, st, "stages"),
+          });
+          messages.push(`Lüfterstufe: ${stage}`);
+        }
       }
 
       // Optionaler Raum-Sollwert für das Heizregister (HR_SetTEMP, 15–30 °C).

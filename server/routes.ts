@@ -5,6 +5,8 @@ import { api } from "@shared/routes";
 import { z } from "zod";
 import { getModbusClient, closeConnection, withModbusWriteContext } from "./lib/modbus";
 import { manualOverrides, loadManualOverrides } from "./lib/manual-override";
+import { isFanStageRegister, isManualFanPercentRegister } from "@shared/fan-speed";
+import { writeFanPercent, writeFanStage } from "./lib/fan-control";
 import { pollDeviceRegisters } from "./lib/poll";
 import { startSimulator, stopSimulator, getSimulatorStatus } from "./lib/simulator";
 import { startAutomationEngine, stopAutomationEngine, startManualBoost } from "./lib/automation";
@@ -201,15 +203,22 @@ export async function registerRoutes(
         if (Number.isNaN(valToPush)) {
           return res.status(400).json({ message: "Value must be a number" });
         }
-        if (register.name === 'Fan Speed') {
-          valToPush = Math.max(1, Math.min(3, Math.round(valToPush)));
-          value = valToPush;
+        if (isManualFanPercentRegister(register)) {
+          const allRegisters = await storage.getRegisters(device.id);
+          const { percent } = await writeFanPercent(client, device.id, allRegisters, valToPush, {
+            afterWrite: (pct) => manualOverrides.manual(device.id, pct, "app", Date.now(), "percent"),
+          });
+          return res.json({ success: true, value: percent });
+        }
+        if (isFanStageRegister(register)) {
+          const allRegisters = await storage.getRegisters(device.id);
+          const { stage } = await writeFanStage(client, device.id, allRegisters, valToPush, {
+            afterWrite: (st) => manualOverrides.manual(device.id, st, "app", Date.now(), "stages"),
+          });
+          return res.json({ success: true, value: stage });
         }
         valToPush = encodeRegisterValue(valToPush, register.dataType, register.scale);
-        await withModbusWriteContext({
-          afterWrite: register.name === "Fan Speed"
-            ? () => manualOverrides.manual(device.id, Number(value), "app") : undefined,
-        }, () => client.writeSingleRegister(register.address, valToPush));
+        await withModbusWriteContext({}, () => client.writeSingleRegister(register.address, valToPush));
       } else if (register.type === 'coil') {
         const val = value === true || value === 1 || value === '1' || value === 'true';
         value = val;
@@ -546,6 +555,10 @@ export async function registerRoutes(
           baseFanSpeed: "Grundlüftung (Stufe 1–3)",
           activeFanSpeed: "Lüftung beim Kühlen (Stufe 1–3)",
           maxFanSpeed: "Max. Kühl-Lüfterstufe (Stufe 1–3)",
+          fanControlMode: "Lüftersteuerung",
+          baseFanPercent: "Grundlüftung (%)",
+          activeFanPercent: "Aktive Lüftung (%)",
+          maxFanPercent: "Maximale Lüftung (%)",
           holdMinutes: "Mindesthaltedauer (Min.)",
           useHeater: "Heizregister nutzen",
           heatProtectionEnabled: "Hitzeschutz aktivieren",

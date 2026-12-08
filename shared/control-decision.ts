@@ -1,3 +1,5 @@
+import type { FanControlMode } from "./fan-speed";
+
 export const CONTROL_DECISION_STALE_MS = 90_000;
 
 export interface ControlDecision {
@@ -7,6 +9,7 @@ export interface ControlDecision {
   actionType: "fan_speed" | "standby";
   requestedValue: number;
   effectiveValue: number | null;
+  fanUnit?: FanControlMode;
   reason: string;
   outcome: "unchanged" | "held" | "applied" | "failed";
   detail: string | null;

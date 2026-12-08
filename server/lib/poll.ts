@@ -40,9 +40,11 @@ export async function pollDeviceRegisters(
 
     let failedCount = 0;
 
-    // Read boost before fan speed: boost's physical stage change is not manual.
-    const ordered = [...registers].sort((a, b) =>
-      Number(b.name.startsWith("Boost ")) - Number(a.name.startsWith("Boost ")));
+    // Read Boost Active before Fan Speed (HR 2), and HR 2 before Manual Fan Speed (HR 17):
+    // boost's physical stage change is not manual, and HR 17 is only active when HR 2 = 255.
+    const pollPriority = (name: string) =>
+      name.startsWith("Boost ") ? 0 : name === "Fan Speed" ? 1 : name === "Manual Fan Speed" ? 2 : 3;
+    const ordered = [...registers].sort((a, b) => pollPriority(a.name) - pollPriority(b.name));
     for (const reg of ordered) {
       let value: any = null;
       const overrideRevision = manualOverrides.revision(deviceId);

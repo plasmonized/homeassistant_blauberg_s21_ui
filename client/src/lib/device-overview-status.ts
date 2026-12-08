@@ -1,9 +1,18 @@
 import type { Register } from "@shared/schema";
+import {
+  S21_MANUAL_SPEED_MODE,
+  isFanStageRegister,
+  isManualFanPercentRegister,
+  isSupplyFanPercentRegister,
+  parseNumericValue,
+  type FanControlMode,
+} from "@shared/fan-speed";
 
 export type FilterCondition = "ok" | "blocked" | "unknown";
 
 export interface DeviceOverviewStatus {
   fanLevel: string | null;
+  fanMode?: FanControlMode;
   mode: string | null;
   power: "on" | "off" | null;
   filter: {
@@ -29,15 +38,26 @@ export function deriveDeviceOverviewStatus(
   registers: Register[] | undefined,
   isConnected: boolean,
 ): DeviceOverviewStatus {
-  const fan = byTag(registers, "fan");
+  const fan = registers?.find(isFanStageRegister) ?? byTag(registers, "fan");
+  const manualFan = registers?.find(isManualFanPercentRegister);
+  const supplyFan = registers?.find(isSupplyFanPercentRegister);
   const mode = byTag(registers, "mode");
   const power = byTag(registers, "power");
   const filter = byTag(registers, "filter");
 
   const fanValue = fan?.lastValue;
-  const fanLevel = fanValue == null || fanValue.trim() === ""
-    ? null
-    : `${fanValue}${fan?.unit ? ` ${fan.unit}` : ""}`;
+  const parsedFan = parseNumericValue(fanValue);
+  let fanLevel: string | null = null;
+  let fanMode: FanControlMode = "stages";
+
+  if (parsedFan === S21_MANUAL_SPEED_MODE) {
+    fanMode = "percent";
+    const pct = parseNumericValue(manualFan?.lastValue) ?? parseNumericValue(supplyFan?.lastValue);
+    fanLevel = pct !== null ? `${Math.round(pct)} %` : "Prozentmodus";
+  } else if (fanValue != null && fanValue.trim() !== "") {
+    fanLevel = `${fanValue}${fan?.unit ? ` ${fan.unit}` : ""}`;
+  }
+
   const modeValue = mode?.lastValue;
   const modeLabel = modeValue == null
     ? null
@@ -61,6 +81,7 @@ export function deriveDeviceOverviewStatus(
 
   return {
     fanLevel,
+    ...(fanMode === "percent" ? { fanMode } : {}),
     mode: modeLabel == null ? null : String(modeLabel),
     power: boolValue(power?.lastValue) === null
       ? null

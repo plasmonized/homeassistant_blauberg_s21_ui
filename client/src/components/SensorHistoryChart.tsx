@@ -19,6 +19,13 @@ import { TrendingUp } from "lucide-react";
 import { withHistoryGaps } from "@/lib/history-chart";
 import { isHistoryTime, nearestHistoryPoint, type HistoryComparisonProps } from "@/lib/history-comparison";
 import { HistoryComparisonReadout, HistoryComparisonTarget } from "@/components/HistoryComparison";
+import {
+  S21_MANUAL_SPEED_MODE,
+  isFanStageRegister,
+  isManualFanPercentRegister,
+  isSupplyFanPercentRegister,
+  parseNumericValue,
+} from "@shared/fan-speed";
 
 interface Props extends HistoryComparisonProps {
   deviceId: number;
@@ -55,12 +62,22 @@ export function SensorHistoryChart({ deviceId, windowEnd, comparisonTime: reques
     ).slice(0, 4),
     [registers]
   );
-  const fanReg = useMemo(() =>
-    (registers ?? []).find(r =>
-      (r.tags ?? []).includes("fan") && r.isWritable
-    ),
+  const fanStageReg = useMemo(() =>
+    (registers ?? []).find(r => isFanStageRegister(r) && r.isWritable)
+    ?? (registers ?? []).find(r => (r.tags ?? []).includes("fan") && r.isWritable),
     [registers]
   );
+  const fanPercentReg = useMemo(() =>
+    (registers ?? []).find(isManualFanPercentRegister)
+    ?? (registers ?? []).find(isSupplyFanPercentRegister),
+    [registers]
+  );
+  const fanIsPercent = useMemo(() => {
+    if (!fanPercentReg) return false;
+    if (parseNumericValue(fanStageReg?.lastValue) === S21_MANUAL_SPEED_MODE) return true;
+    return Boolean(history?.some(pt => fanStageReg && pt.registerId === fanStageReg.id && pt.value === S21_MANUAL_SPEED_MODE));
+  }, [fanStageReg, fanPercentReg, history]);
+  const fanReg = fanIsPercent ? fanPercentReg : fanStageReg;
 
   const relevantIds = useMemo(() => {
     const ids = new Set(tempRegs.map(r => r.id));
@@ -74,6 +91,8 @@ export function SensorHistoryChart({ deviceId, windowEnd, comparisonTime: reques
     const byTime = new Map<number, { t: number; [key: string]: string | number }>();
     for (const pt of history) {
       if (!relevantIds.has(pt.registerId)) continue;
+      // Ignore the 255 sentinel value when plotting stage 1–3 history.
+      if (!fanIsPercent && fanStageReg && pt.registerId === fanStageReg.id && pt.value === S21_MANUAL_SPEED_MODE) continue;
       const timestamp = new Date(pt.t).getTime();
       if (!Number.isFinite(timestamp)) continue;
       if (!byTime.has(timestamp)) byTime.set(timestamp, { t: timestamp });
@@ -82,14 +101,19 @@ export function SensorHistoryChart({ deviceId, windowEnd, comparisonTime: reques
     return Array.from(byTime.values()).sort((a, b) =>
       a.t - b.t
     );
-  }, [history, relevantIds]);
+  }, [history, relevantIds, fanIsPercent, fanStageReg]);
 
   const windowStart = windowEnd - 48 * 60 * 60 * 1000;
   const visiblePoints = chartData.filter(point => point.t >= windowStart && point.t <= windowEnd);
   const visibleChartData = withHistoryGaps(visiblePoints, t => ({ t }));
   const comparisonSeries = [
     ...tempRegs.map(reg => ({ key: `r_${reg.id}`, ...getSeriesInfo(reg.name), unit: "°C" })),
-    ...(fanReg ? [{ key: `r_${fanReg.id}`, label: "Lüfterstufe", color: FAN_COLOR, unit: "" }] : []),
+    ...(fanReg ? [{
+      key: `r_${fanReg.id}`,
+      label: fanIsPercent ? "Lüfterleistung" : "Lüfterstufe",
+      color: FAN_COLOR,
+      unit: fanIsPercent ? "%" : "",
+    }] : []),
   ];
   const readings = comparisonTime === null ? [] : comparisonSeries.map(series => {
     // Register samples may have distinct timestamps even within one poll.
@@ -144,9 +168,10 @@ export function SensorHistoryChart({ deviceId, windowEnd, comparisonTime: reques
           <YAxis
             yAxisId="fan"
             orientation="right"
-            domain={[0.5, 3.5]}
-            ticks={[1, 2, 3]}
-            width={36}
+            domain={fanIsPercent ? [0, 100] : [0.5, 3.5]}
+            ticks={fanIsPercent ? [0, 25, 50, 75, 100] : [1, 2, 3]}
+            unit={fanIsPercent ? "%" : undefined}
+            width={40}
             tick={fanReg ? CHART_TICK : false}
             axisLine={Boolean(fanReg)}
             tickLine={Boolean(fanReg)}
@@ -177,7 +202,7 @@ export function SensorHistoryChart({ deviceId, windowEnd, comparisonTime: reques
               yAxisId="fan"
               type="stepAfter"
               dataKey={`r_${fanReg.id}`}
-              name="Lüfterstufe"
+              name={fanIsPercent ? "Lüfterleistung" : "Lüfterstufe"}
               stroke={FAN_COLOR}
               isAnimationActive={false}
               dot={false}

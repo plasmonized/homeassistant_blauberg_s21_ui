@@ -26,6 +26,12 @@ import { useControlProfiles } from "@/hooks/use-control-profiles";
 import { useAppStatus } from "@/hooks/use-sensor-history";
 import { formatDistanceToNow } from "date-fns";
 import type { ControlProfile, ExternalSensor } from "@shared/schema";
+import {
+  isFanStageRegister,
+  isManualFanPercentRegister,
+  isMaxFanLimitRegister,
+  isMinFanLimitRegister,
+} from "@shared/fan-speed";
 
 function ExternalSensorValueCard({ sensor }: { sensor: ExternalSensor }) {
   const isHumidity = sensor.sensorType.includes("humidity");
@@ -186,13 +192,19 @@ export default function DeviceDetail() {
   const sensors = registers?.filter(r => !r.isWritable && r.type !== 'coil');
 
   // Group controls by category using tags
+  const hasFanStageReg = Boolean(registers?.some(isFanStageRegister));
+  const isIntegratedFanHelper = (r: { name: string; type: string; address: number }) =>
+    hasFanStageReg && (isManualFanPercentRegister(r) || isMinFanLimitRegister(r) || isMaxFanLimitRegister(r));
   const systemControls    = controls?.filter(r => hasTag(r, 'power'));
   // Sourced from all registers (not just `controls`) so the read-only Bypass Status
   // register renders next to the Bypass Control card instead of a separate sensors group.
-  const ventilationControls = registers?.filter(r => hasTag(r, 'fan', 'mode', 'bypass') && !hasTag(r, 'power'));
+  // Manual Fan Speed (HR 17) & Min/Max limits (HR 3/4) are integrated directly into the Fan Speed card.
+  const ventilationControls = registers?.filter(r =>
+    hasTag(r, 'fan', 'mode', 'bypass') && !hasTag(r, 'power') && !isIntegratedFanHelper(r) && !hasTag(r, 'supply', 'extract')
+  );
   const boostControls     = controls?.filter(r => hasTag(r, 'boost'));
   const otherControls     = controls?.filter(r =>
-    !systemControls?.includes(r) && !ventilationControls?.includes(r) && !boostControls?.includes(r));
+    !systemControls?.includes(r) && !ventilationControls?.includes(r) && !boostControls?.includes(r) && !isIntegratedFanHelper(r));
 
   // External sensors that actively provide values (lastValue != null)
   // These replace S21 register cards for sensor types the S21 doesn't have built-in.
@@ -214,9 +226,11 @@ export default function DeviceDetail() {
     return true;
   });
   // Bypass status is already shown alongside Bypass Control in ventilationControls above.
-  const statusSensors     = sensors?.filter(r => hasTag(r, 'filter', 'status') && !hasTag(r, 'temperature', 'humidity', 'co2', 'bypass'));
+  const statusSensors     = sensors?.filter(r =>
+    hasTag(r, 'filter', 'status') && !hasTag(r, 'temperature', 'humidity', 'co2', 'bypass') && !isIntegratedFanHelper(r)
+  );
   const otherSensors      = sensors?.filter(r =>
-    !tempSensors?.includes(r) && !airQualitySensors?.includes(r) && !statusSensors?.includes(r) && !hasTag(r, 'bypass'));
+    !tempSensors?.includes(r) && !airQualitySensors?.includes(r) && !statusSensors?.includes(r) && !hasTag(r, 'bypass') && !isIntegratedFanHelper(r));
 
   return (
     <div className="min-h-screen bg-background">
@@ -423,7 +437,7 @@ export default function DeviceDetail() {
                     <h3 className="text-sm font-medium text-muted-foreground mb-3 uppercase tracking-wider">Lüftung</h3>
                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
                       {ventilationControls.map(register => (
-                        <RegisterCard key={register.id} register={register} deviceId={deviceId} />
+                        <RegisterCard key={register.id} register={register} deviceId={deviceId} allRegisters={registers} />
                       ))}
                     </div>
                   </div>

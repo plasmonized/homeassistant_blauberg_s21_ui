@@ -1,6 +1,7 @@
 import { AlertCircle, Check, CircleHelp, Fan, Filter, Radio, ShieldAlert, Wifi } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 import type { ControlProfile, Device, Register } from "@shared/schema";
+import { formatFanValue } from "@shared/fan-speed";
 import type { ControlDecision } from "@shared/control-decision";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
@@ -128,7 +129,11 @@ export function DeviceOverview({
               </div>
             ) : (
               <div className="grid grid-cols-2 gap-2">
-                <StatusValue label="Lüfterstufe" value={status.fanLevel ?? "Keine Daten"} icon={<Fan className="h-3.5 w-3.5" />} />
+                <StatusValue
+                  label={status.fanMode === "percent" ? "Lüfterleistung" : "Lüfterstufe"}
+                  value={status.fanLevel ?? "Keine Daten"}
+                  icon={<Fan className="h-3.5 w-3.5" />}
+                />
                 <StatusValue label="Modus" value={status.mode ?? "Keine Daten"} />
                 <StatusValue
                   label="Betrieb"
@@ -275,10 +280,11 @@ function DecisionDetails({
     failed: "Ausgang konnte nicht gesetzt werden.",
   };
   const isStandby = decision.actionType === "standby";
-  const requestedOutput = isStandby ? "Standby" : `Stufe ${decision.requestedValue}`;
+  const fanUnit = decision.fanUnit ?? "stages";
+  const requestedOutput = isStandby ? "Standby" : formatFanValue(decision.requestedValue, fanUnit);
   const effectiveOutput = decision.effectiveValue === null
     ? requestedOutput
-    : isStandby ? "Standby" : `Stufe ${decision.effectiveValue}`;
+    : isStandby ? "Standby" : formatFanValue(decision.effectiveValue, fanUnit);
   const proposedOutput = decision.outcome === "failed"
     ? `Angefordert: ${requestedOutput}`
     : `Ausgang: ${effectiveOutput}`;

@@ -25,7 +25,8 @@
     "test:wakeup": "tsx scripts/test-hitzeschutz-wakeup.ts",
     "test:badge": "tsx scripts/test-heat-protection-badge.ts",
     "test:hitzeschutz-persistence": "tsx scripts/test-hitzeschutz-persistence.ts",
-    "test:int16": "tsx scripts/test-int16-decoding.ts"
+    "test:int16": "tsx scripts/test-int16-decoding.ts",
+    "test:fan-percent": "tsx scripts/test-fan-percent.ts"
   },
   "dependencies": {
     "@hookform/resolvers": "^3.10.0",

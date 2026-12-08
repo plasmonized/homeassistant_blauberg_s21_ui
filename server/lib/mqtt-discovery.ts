@@ -1,5 +1,12 @@
 import { manualOverrides } from "./manual-override";
 import { withModbusWriteContext } from "./modbus";
+import {
+  S21_MANUAL_SPEED_MODE,
+  getFanPercentBounds,
+  isFanStageRegister,
+  isManualFanPercentRegister,
+} from "@shared/fan-speed";
+import { writeFanPercent, writeFanStage } from "./fan-control";
 /**
  * Home Assistant MQTT Discovery Publisher
  * Publishes S21 registers as native HA entities via MQTT Discovery
@@ -173,6 +180,7 @@ export async function discoverDevice(deviceId: number): Promise<void> {
   if (!device) return;
 
   const registers = await storage.getRegisters(deviceId);
+  const fanPercentBounds = getFanPercentBounds(registers);
 
   // Publish availability
   publishAvailability(true);
@@ -207,8 +215,12 @@ export async function discoverDevice(deviceId: number): Promise<void> {
       } else {
         discoverBinarySensor(uniqueId, reg.name);
       }
+    } else if (isManualFanPercentRegister(reg) && reg.isWritable) {
+      discoverNumber(uniqueId, reg.name, reg.unit || "%", fanPercentBounds.min, fanPercentBounds.max, 1);
     } else if (hasTag("fan") && reg.isWritable) {
       discoverNumber(uniqueId, reg.name, null, 1, 3, 1);
+    } else if (hasTag("fan") && !reg.isWritable) {
+      discoverSensor(uniqueId, reg.name, reg.unit || "%", null, "measurement");
     } else if (hasTag("mode") && reg.isWritable) {
       const options = reg.options ? Object.values(reg.options) as string[] : ["Lüftung", "Heizung", "Kühlung", "Auto"];
       discoverSelect(uniqueId, reg.name, options);
@@ -240,6 +252,9 @@ export async function publishRegisterStates(deviceId: number): Promise<void> {
 
     // Format switch / binary states (System State, Boost Switch, Boost Active)
     if (reg.lastValue === null) continue;
+    // HR 2 = 255 indicates manual percentage mode; do not publish 255 to the
+    // 1..3 Fan Speed number entity so Home Assistant does not log range errors.
+    if (isFanStageRegister(reg) && Number(reg.lastValue) === S21_MANUAL_SPEED_MODE) continue;
     if (reg.dataType === "bool") {
       value = value === "1" || value === "true" ? "ON" : "OFF";
     }
@@ -305,13 +320,36 @@ export async function setupCommandHandlers(): Promise<void> {
       }
       if (!Number.isFinite(value)) continue;
 
-      // Hardware only supports fan speed levels 1-3 (Blauberg S21). Clamp any
-      // incoming MQTT command for the Fan Speed register so a manual/scripted
-      // publish of 0, 4, or 5 can never reach Modbus.
-      if ((reg.tags ?? []).includes("fan")) {
-        const clamped = Math.max(1, Math.min(3, Math.round(Number(value))));
-        value = clamped;
+      if (isManualFanPercentRegister(reg)) {
+        try {
+          const { getModbusClient } = await import("./modbus");
+          const client = await getModbusClient(device.id, device.ip, device.port, device.slaveId);
+          const { percent } = await writeFanPercent(client, device.id, registers, Number(value), {
+            afterWrite: (pct) => manualOverrides.manual(device.id, pct, "mqtt", Date.now(), "percent"),
+          });
+          await publishRegisterStates(device.id);
+          console.log(`[MQTT] Wrote manual fan speed ${percent}% (HR 17 + HR 2=255)`);
+        } catch (err) {
+          console.error(`[MQTT] Failed to write manual fan speed %:`, err);
+        }
+        continue;
       }
+
+      if (isFanStageRegister(reg)) {
+        try {
+          const { getModbusClient } = await import("./modbus");
+          const client = await getModbusClient(device.id, device.ip, device.port, device.slaveId);
+          const { stage } = await writeFanStage(client, device.id, registers, Number(value), {
+            afterWrite: (st) => manualOverrides.manual(device.id, st, "mqtt", Date.now(), "stages"),
+          });
+          await publishRegisterStates(device.id);
+          console.log(`[MQTT] Wrote ${stage} to ${reg.type} register ${address}`);
+        } catch (err) {
+          console.error(`[MQTT] Failed to write to ${reg.type} register ${address}:`, err);
+        }
+        continue;
+      }
+
       if ((reg.tags ?? []).includes("setpoint") && (value < 15 || value > 30)) continue;
       const storedValue = value;
 
@@ -323,11 +361,7 @@ export async function setupCommandHandlers(): Promise<void> {
       try {
         const { getModbusClient } = await import("./modbus");
         const client = await getModbusClient(device.id, device.ip, device.port, device.slaveId);
-        await withModbusWriteContext({
-          afterWrite: reg.name === "Fan Speed"
-            ? () => manualOverrides.manual(device.id, storedValue, "mqtt")
-            : undefined,
-        }, async () => {
+        await withModbusWriteContext({}, async () => {
           if (reg.type === "coil") {
             await client.writeSingleCoil(address, Boolean(value));
           } else {

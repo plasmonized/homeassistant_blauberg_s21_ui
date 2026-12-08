@@ -172,6 +172,7 @@ function getSetpointLabel(controlType: string, params: Record<string, any>): str
 // Extracted to a separate file so it can be unit-tested without React deps.
 // Tests: scripts/test-heat-protection-badge.ts
 import { getHeatProtectionStatus } from "@/lib/heat-protection";
+import { getFanPercentBounds, type FanControlMode } from "@shared/fan-speed";
 
 function getHoldStatus(logs: any[], profileId: number): { active: boolean; remainingMin: number | null } {
   if (!logs || logs.length === 0) return { active: false, remainingMin: null };
@@ -298,6 +299,16 @@ export function ControlProfilesPanel({ deviceId }: ControlProfilesPanelProps) {
     }
     const paramsWithoutLegacyMappings = { ...params };
     delete paramsWithoutLegacyMappings.sensorMappings;
+    if (schemaType === "base_profile" && paramsWithoutLegacyMappings.fanControlMode === "percent") {
+      const defaults = { baseFanPercent: 35, activeFanPercent: 65, maxFanPercent: 100 };
+      for (const [k, fallback] of Object.entries(defaults)) {
+        const raw = paramsWithoutLegacyMappings[k];
+        const parsed = raw === null || raw === undefined || raw === "" ? fallback : Number(raw);
+        paramsWithoutLegacyMappings[k] = Number.isFinite(parsed)
+          ? Math.max(fanPercentBounds.min, Math.min(fanPercentBounds.max, Math.round(parsed)))
+          : fallback;
+      }
+    }
     const finalParams = schemaType === "base_profile"
       ? {
           ...paramsWithoutLegacyMappings,
@@ -517,10 +528,18 @@ export function ControlProfilesPanel({ deviceId }: ControlProfilesPanelProps) {
   const DEDICATED_KEYS = new Set([
     "useExternalSensors", "useHeater", "heatProtectionEnabled",
     "heatShutdownAbove", "co2OverrideThreshold", "humidityOverrideThreshold",
+    "fanControlMode", "baseFanPercent", "activeFanPercent", "maxFanPercent",
   ]);
+  const fanPercentBounds = getFanPercentBounds(registers as any);
+  const baseFanMode: FanControlMode = params.fanControlMode === "percent" ? "percent" : "stages";
   const setpointEntries = dialogParamEntries.filter(([key]) =>
     !isExpertParam(key) && !DEDICATED_KEYS.has(key) &&
-    !(isBaseProfile && ["co2ControlEnabled", "humidityControlEnabled", "co2Setpoint", "co2BoostThreshold", "humiditySetpoint", "humidityBoostThreshold", "co2Hysteresis", "humidityHysteresis"].includes(key))
+    !(isBaseProfile && [
+      "co2ControlEnabled", "humidityControlEnabled",
+      "co2Setpoint", "co2BoostThreshold", "humiditySetpoint", "humidityBoostThreshold",
+      "co2Hysteresis", "humidityHysteresis",
+      "baseFanSpeed", "activeFanSpeed", "maxFanSpeed",
+    ].includes(key))
   );
   const expertEntries   = dialogParamEntries.filter(([key]) => isExpertParam(key) && !DEDICATED_KEYS.has(key) &&
     !(isBaseProfile && ["co2Hysteresis", "humidityHysteresis"].includes(key)));
@@ -700,6 +719,99 @@ export function ControlProfilesPanel({ deviceId }: ControlProfilesPanelProps) {
                         </div>
                       </div>
                     </>
+                  )}
+
+                  {isBaseProfile && (
+                    <div className="space-y-3 rounded-lg border border-border/50 p-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <h4 className="text-sm font-semibold">Lüftersteuerung</h4>
+                          <p className="text-xs text-muted-foreground mt-0.5">
+                            Standardmäßig nutzt das Grundprofil die 3 festen Stufen. Optional kann die Lüftung feiner in Prozent geregelt werden.
+                          </p>
+                        </div>
+                        <div className="inline-grid grid-cols-2 rounded-md border border-border/60 bg-muted/40 p-0.5 text-xs" role="group" aria-label="Lüftersteuerung Modus">
+                          <button
+                            type="button"
+                            onClick={() => handleParamChange("fanControlMode", "stages")}
+                            className={`rounded px-3 py-1 font-medium transition-colors ${
+                              baseFanMode === "stages" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"
+                            }`}
+                            data-testid="button-base-fan-mode-stages"
+                          >
+                            Stufen (1–3)
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleParamChange("fanControlMode", "percent")}
+                            className={`rounded px-3 py-1 font-medium transition-colors ${
+                              baseFanMode === "percent" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"
+                            }`}
+                            data-testid="button-base-fan-mode-percent"
+                          >
+                            Prozent (%)
+                          </button>
+                        </div>
+                      </div>
+
+                      {baseFanMode === "percent" ? (
+                        <>
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                            {[
+                              ["baseFanPercent", "Grundlüftung (%)", 35],
+                              ["activeFanPercent", "Aktive Lüftung (%)", 65],
+                              ["maxFanPercent", "Maximale Lüftung (%)", 100],
+                            ].map(([key, label, fallback]) => {
+                              const rawValue = params[key as string];
+                              const inputValue = rawValue === undefined ? fallback : (rawValue ?? "");
+                              return (
+                                <div key={key as string} className="space-y-1.5">
+                                  <Label htmlFor={`input-${key}`} className="text-xs">{label}</Label>
+                                  <Input
+                                    id={`input-${key}`}
+                                    type="number"
+                                    min={fanPercentBounds.min}
+                                    max={fanPercentBounds.max}
+                                    step={1}
+                                    value={inputValue}
+                                    onChange={(e) => {
+                                      if (e.target.value === "") {
+                                        handleParamChange(key as string, null);
+                                        return;
+                                      }
+                                      const parsed = Number(e.target.value);
+                                      if (!Number.isNaN(parsed)) {
+                                        handleParamChange(key as string, parsed);
+                                      }
+                                    }}
+                                    onBlur={() => {
+                                      const current = params[key as string];
+                                      const num = current === null || current === undefined || current === ""
+                                        ? (fallback as number)
+                                        : Number(current);
+                                      const clamped = Number.isFinite(num)
+                                        ? Math.max(fanPercentBounds.min, Math.min(fanPercentBounds.max, Math.round(num)))
+                                        : (fallback as number);
+                                      handleParamChange(key as string, clamped);
+                                    }}
+                                    data-testid={`input-param-${key}`}
+                                  />
+                                </div>
+                              );
+                            })}
+                          </div>
+                          <p className="text-xs text-muted-foreground">
+                            Zulässiger Bereich laut Gerät: {fanPercentBounds.min}–{fanPercentBounds.max} %. Eine Abschaltung (0 %) erfolgt nicht über die Lüfterleistung, sondern ausschließlich über Hitzeschutz / System State.
+                          </p>
+                        </>
+                      ) : (
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                          {renderParamInput("baseFanSpeed", params.baseFanSpeed ?? 1, "Grundlüftung (Stufe 1–3)")}
+                          {renderParamInput("activeFanSpeed", params.activeFanSpeed ?? 2, "Aktive Lüftung (Stufe 1–3)")}
+                          {renderParamInput("maxFanSpeed", params.maxFanSpeed ?? 3, "Max. Lüfterstufe (Stufe 1–3)")}
+                        </div>
+                      )}
+                    </div>
                   )}
 
                   {isBaseProfile && (
@@ -1041,6 +1153,14 @@ export function ControlProfilesPanel({ deviceId }: ControlProfilesPanelProps) {
               ))}
               <span className="text-muted-foreground">
                 Raumluft: {baseProfile.parameters?.co2ControlEnabled ? "CO₂ aktiv" : "CO₂ aus"} · {baseProfile.parameters?.humidityControlEnabled ? "Feuchte aktiv" : "Feuchte aus"}
+              </span>
+              <span className="text-muted-foreground" data-testid="base-profile-fan-mode-summary">
+                Lüfter:{" "}
+                <span className="font-medium text-foreground">
+                  {baseProfile.parameters?.fanControlMode === "percent"
+                    ? `Prozent (${baseProfile.parameters?.baseFanPercent ?? 35} / ${baseProfile.parameters?.activeFanPercent ?? 65} / ${baseProfile.parameters?.maxFanPercent ?? 100} %)`
+                    : `Stufen (${baseProfile.parameters?.baseFanSpeed ?? 1} / ${baseProfile.parameters?.activeFanSpeed ?? 2} / ${baseProfile.parameters?.maxFanSpeed ?? 3})`}
+                </span>
               </span>
             </div>
             {baseProfile.enabled && (() => {

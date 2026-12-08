@@ -2,6 +2,9 @@ import express, { type Request, Response, NextFunction } from "express";
 import { registerRoutes } from "./routes";
 import { serveStatic } from "./static";
 import { createServer } from "http";
+import { stopAutomationEngine } from "./lib/automation";
+import { disconnectMqtt } from "./lib/mqtt-client";
+import { pool } from "./db";
 
 const app = express();
 const httpServer = createServer(app);
@@ -138,4 +141,37 @@ app.use((req, res, next) => {
       }
     },
   );
+
+  let shuttingDown = false;
+  const gracefulShutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    log(`Received ${signal}, shutting down cleanly...`);
+    const forceTimer = setTimeout(() => {
+      log("Shutdown timeout reached, forcing exit");
+      process.exit(0);
+    }, 5000);
+    forceTimer.unref();
+
+    try {
+      stopAutomationEngine();
+    } catch {}
+    try {
+      await disconnectMqtt();
+    } catch {}
+    await new Promise<void>((resolve) => {
+      httpServer.close(() => resolve());
+    });
+    try {
+      await pool.end();
+    } catch {}
+    process.exit(0);
+  };
+
+  process.on("SIGTERM", () => {
+    void gracefulShutdown("SIGTERM");
+  });
+  process.on("SIGINT", () => {
+    void gracefulShutdown("SIGINT");
+  });
 })();

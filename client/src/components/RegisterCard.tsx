@@ -1,5 +1,16 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Register, TAG_LABELS, TAG_COLORS, LOCATION_TAGS, FUNCTION_TAGS, ROLE_TAGS } from "@shared/schema";
+import {
+  S21_MANUAL_SPEED_MODE,
+  clampFanPercent,
+  getFanPercentBounds,
+  isExtractFanPercentRegister,
+  isFanStageRegister,
+  isManualFanPercentRegister,
+  isSupplyFanPercentRegister,
+  parseNumericValue,
+  type FanControlMode,
+} from "@shared/fan-speed";
 import { Card, CardContent } from "@/components/ui/card";
 import { Switch } from "@/components/ui/switch";
 import { Button } from "@/components/ui/button";
@@ -31,10 +42,13 @@ import { cn } from "@/lib/utils";
 interface RegisterCardProps {
   register: Register;
   deviceId: number;
+  allRegisters?: Register[];
 }
 
-const isFanSpeed = (reg: Register) =>
-  reg.name.toLowerCase().includes("fan") && reg.name.toLowerCase().includes("speed");
+const isFanSpeed = (reg: Register) => isFanStageRegister(reg);
+const isManualFanSpeed = (reg: Register) => isManualFanPercentRegister(reg);
+const isAnyFanRegister = (reg: Register) =>
+  isFanStageRegister(reg) || isManualFanPercentRegister(reg) || isSupplyFanPercentRegister(reg) || isExtractFanPercentRegister(reg);
 const isSystemPower = (reg: Register) =>
   reg.name.toLowerCase().includes("system") && reg.dataType === "bool";
 const isOperationMode = (reg: Register) =>
@@ -170,12 +184,37 @@ function EditRegisterDialog({
   );
 }
 
-export function RegisterCard({ register, deviceId }: RegisterCardProps) {
+export function RegisterCard({ register, deviceId, allRegisters }: RegisterCardProps) {
   const [isEditing, setIsEditing] = useState(false);
   const [editValue, setEditValue] = useState("");
   const [showMetaEdit, setShowMetaEdit] = useState(false);
   const writeMutation = useWriteRegister();
   const deleteMutation = useDeleteRegister();
+
+  const manualFanReg = allRegisters?.find(isManualFanPercentRegister);
+  const supplyFanReg = allRegisters?.find(isSupplyFanPercentRegister);
+  const extractFanReg = allRegisters?.find(isExtractFanPercentRegister);
+  const fanPercentBounds = getFanPercentBounds(allRegisters);
+  const isLivePercentMode = isFanSpeed(register) && parseNumericValue(register.lastValue) === S21_MANUAL_SPEED_MODE;
+  const liveManualPercent = parseNumericValue(manualFanReg?.lastValue)
+    ?? parseNumericValue(isManualFanSpeed(register) ? register.lastValue : null)
+    ?? parseNumericValue(supplyFanReg?.lastValue);
+  const [fanUiMode, setFanUiMode] = useState<FanControlMode>(() => (isLivePercentMode ? "percent" : "stages"));
+  const [draftPercent, setDraftPercent] = useState<number>(() =>
+    clampFanPercent(liveManualPercent ?? Math.round((fanPercentBounds.min + fanPercentBounds.max) / 2), fanPercentBounds)
+  );
+
+  useEffect(() => {
+    if (isFanSpeed(register)) {
+      setFanUiMode(isLivePercentMode ? "percent" : "stages");
+    }
+  }, [isLivePercentMode, register.id]);
+
+  useEffect(() => {
+    if (liveManualPercent !== null) {
+      setDraftPercent(clampFanPercent(liveManualPercent, fanPercentBounds));
+    }
+  }, [liveManualPercent, fanPercentBounds.min, fanPercentBounds.max]);
 
   const isWritable = register.isWritable;
   const displayValue = register.lastValue !== null ? register.lastValue : "--";
@@ -207,7 +246,7 @@ export function RegisterCard({ register, deviceId }: RegisterCardProps) {
   };
 
   const getIcon = () => {
-    if (isFanSpeed(register)) return <Fan className="w-4 h-4 text-blue-500" />;
+    if (isAnyFanRegister(register)) return <Fan className="w-4 h-4 text-blue-500" />;
     if (isSystemPower(register)) return <Zap className="w-4 h-4 text-yellow-500" />;
     if (isBoost(register)) return <Rocket className="w-4 h-4 text-purple-500" />;
     if (isOperationMode(register)) return <Home className="w-4 h-4 text-emerald-500" />;
@@ -282,31 +321,170 @@ export function RegisterCard({ register, deviceId }: RegisterCardProps) {
     if (isFanSpeed(register) && isNumber) {
       const currentSpeed = !isNaN(numValue) ? numValue : 0;
       const speeds = [1, 2, 3];
+      const canUsePercent = Boolean(manualFanReg?.isWritable);
+      const supplyActual = parseNumericValue(supplyFanReg?.lastValue);
+      const extractActual = parseNumericValue(extractFanReg?.lastValue);
+
+      const handleWritePercent = (targetPct: number) => {
+        if (!manualFanReg || !isWritable) return;
+        const clamped = clampFanPercent(targetPct, fanPercentBounds);
+        setDraftPercent(clamped);
+        writeMutation.mutate({ id: manualFanReg.id, value: clamped, deviceId });
+      };
+
       return (
         <div className="space-y-3">
+          {canUsePercent && (
+            <div className="grid grid-cols-2 rounded-md border border-border/60 bg-muted/40 p-0.5 text-xs" role="group" aria-label="Lüfter-Steuermodus">
+              <button
+                type="button"
+                onClick={() => setFanUiMode("stages")}
+                className={cn(
+                  "rounded py-1 font-medium transition-colors",
+                  fanUiMode === "stages" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"
+                )}
+                data-testid={`button-fan-mode-stages-${register.id}`}
+              >
+                Stufen (1–3)
+              </button>
+              <button
+                type="button"
+                onClick={() => setFanUiMode("percent")}
+                className={cn(
+                  "rounded py-1 font-medium transition-colors",
+                  fanUiMode === "percent" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"
+                )}
+                data-testid={`button-fan-mode-percent-${register.id}`}
+              >
+                Prozent (%)
+              </button>
+            </div>
+          )}
+
+          {fanUiMode === "percent" && canUsePercent ? (
+            <div className="space-y-2.5">
+              <div className="flex items-baseline justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Fan className="w-5 h-5 text-blue-400" />
+                  <span className="text-2xl font-bold font-mono tabular-nums" data-testid={`text-fan-percent-${register.id}`}>
+                    {draftPercent}
+                  </span>
+                  <span className="text-xs text-muted-foreground">%</span>
+                </div>
+                <span className="text-[10px] text-muted-foreground">
+                  {isLivePercentMode ? "Prozentmodus aktiv" : "Vorschau · noch Stufe " + (currentSpeed >= 1 && currentSpeed <= 3 ? currentSpeed : "–")}
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <Button
+                  size="icon"
+                  variant="outline"
+                  className="h-9 w-9 shrink-0"
+                  onClick={() => handleWritePercent(draftPercent - 5)}
+                  disabled={writeMutation.isPending || !isWritable || draftPercent <= fanPercentBounds.min}
+                  data-testid={`button-fan-percent-dec-${register.id}`}
+                >
+                  <Minus className="w-4 h-4" />
+                </Button>
+                <Slider
+                  value={[draftPercent]}
+                  min={fanPercentBounds.min}
+                  max={fanPercentBounds.max}
+                  step={1}
+                  onValueChange={(val) => setDraftPercent(val[0])}
+                  onValueCommit={(val) => handleWritePercent(val[0])}
+                  disabled={writeMutation.isPending || !isWritable}
+                  className="flex-1"
+                  data-testid={`slider-fan-percent-${register.id}`}
+                />
+                <Button
+                  size="icon"
+                  variant="outline"
+                  className="h-9 w-9 shrink-0"
+                  onClick={() => handleWritePercent(draftPercent + 5)}
+                  disabled={writeMutation.isPending || !isWritable || draftPercent >= fanPercentBounds.max}
+                  data-testid={`button-fan-percent-inc-${register.id}`}
+                >
+                  <Plus className="w-4 h-4" />
+                </Button>
+              </div>
+              <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                <span>Grenzen: {fanPercentBounds.min}–{fanPercentBounds.max} %</span>
+                {(!isLivePercentMode || liveManualPercent !== draftPercent) && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    className="h-7 px-2.5 text-xs"
+                    onClick={() => handleWritePercent(draftPercent)}
+                    disabled={writeMutation.isPending || !isWritable}
+                    data-testid={`button-fan-percent-apply-${register.id}`}
+                  >
+                    Übernehmen
+                  </Button>
+                )}
+              </div>
+              {(supplyActual !== null || extractActual !== null) && (
+                <p className="text-[10px] text-muted-foreground">
+                  Ist-Leistung: {supplyActual !== null ? `Zu ${supplyActual} %` : ""}{supplyActual !== null && extractActual !== null ? " · " : ""}{extractActual !== null ? `Ab ${extractActual} %` : ""}
+                </p>
+              )}
+            </div>
+          ) : (
+            <div className="space-y-3">
+              <div className="flex items-baseline justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Fan className="w-5 h-5 text-blue-400" />
+                  <span className="text-2xl font-bold font-mono">
+                    {isLivePercentMode ? `${liveManualPercent ?? "–"} %` : (currentSpeed >= 1 && currentSpeed <= 3 ? currentSpeed : "–")}
+                  </span>
+                  {!isLivePercentMode && <span className="text-xs text-muted-foreground">/ 3</span>}
+                </div>
+                {isLivePercentMode && (
+                  <span className="text-[10px] text-muted-foreground">Prozentmodus</span>
+                )}
+              </div>
+              <div className="flex gap-1">
+                {speeds.map((value) => (
+                  <Button
+                    key={value}
+                    variant={!isLivePercentMode && currentSpeed === value ? "default" : "outline"}
+                    size="sm"
+                    className={cn(
+                      "flex-1 h-10 text-sm font-semibold",
+                      !isLivePercentMode && currentSpeed === value && "bg-primary text-primary-foreground"
+                    )}
+                    onClick={() => handleFanSpeed(value)}
+                    disabled={writeMutation.isPending || !isWritable}
+                    data-testid={`button-fan-speed-${value}-${register.id}`}
+                  >
+                    {value}
+                  </Button>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    if (isManualFanSpeed(register) && isNumber) {
+      const currentPct = clampFanPercent(!isNaN(numValue) ? numValue : draftPercent, fanPercentBounds);
+      return (
+        <div className="space-y-2.5">
           <div className="flex items-center gap-2">
             <Fan className="w-5 h-5 text-blue-400" />
-            <span className="text-2xl font-bold font-mono">{currentSpeed >= 1 ? currentSpeed : "–"}</span>
-            <span className="text-xs text-muted-foreground">/ 3</span>
+            <span className="text-2xl font-bold font-mono tabular-nums">{currentPct}</span>
+            <span className="text-xs text-muted-foreground">% ({fanPercentBounds.min}–{fanPercentBounds.max})</span>
           </div>
-          <div className="flex gap-1">
-            {speeds.map((value) => (
-              <Button
-                key={value}
-                variant={currentSpeed === value ? "default" : "outline"}
-                size="sm"
-                className={cn(
-                  "flex-1 h-10 text-sm font-semibold",
-                  currentSpeed === value && "bg-primary text-primary-foreground"
-                )}
-                onClick={() => handleFanSpeed(value)}
-                disabled={writeMutation.isPending || !isWritable}
-                data-testid={`button-fan-speed-${value}-${register.id}`}
-              >
-                {value}
-              </Button>
-            ))}
-          </div>
+          <Slider
+            value={[currentPct]}
+            min={fanPercentBounds.min}
+            max={fanPercentBounds.max}
+            step={1}
+            onValueCommit={(val) => handleWrite(val[0])}
+            disabled={writeMutation.isPending || !isWritable}
+            data-testid={`slider-manual-fan-${register.id}`}
+          />
         </div>
       );
     }
@@ -598,7 +776,7 @@ export function RegisterCard({ register, deviceId }: RegisterCardProps) {
             >
               <Settings2 className="w-3 h-3 text-muted-foreground" />
             </Button>
-            {isWritable && !isBool && !isEnum && !isFanSpeed(register) && !isTemperatureSetpoint(register) && !isEditing && (
+            {isWritable && !isBool && !isEnum && !isFanSpeed(register) && !isManualFanSpeed(register) && !isTemperatureSetpoint(register) && !isEditing && (
               <Button size="icon" variant="ghost" className="h-7 w-7" onClick={() => {
                 setEditValue(displayValue !== "--" ? displayValue : "0");
                 setIsEditing(true);

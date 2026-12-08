@@ -2,6 +2,28 @@
 
 set -e
 
+APP_PID=""
+PG_STARTED="0"
+PG_BASE="/data/postgresql"
+PG_DATA="$PG_BASE/data"
+PG_LOG="$PG_DATA/server.log"
+
+cleanup() {
+    set +e
+    bashio::log.info "Stoppe Blauberg S21 Ventilation Controller..."
+    if [ -n "$APP_PID" ] && kill -0 "$APP_PID" 2>/dev/null; then
+        kill -TERM "$APP_PID" 2>/dev/null || true
+        wait "$APP_PID" 2>/dev/null || true
+    fi
+    if [ "$PG_STARTED" = "1" ]; then
+        bashio::log.info "Stoppe PostgreSQL Datenbank..."
+        su - postgres -c "pg_ctl -D '$PG_DATA' -m fast stop" 2>/dev/null || true
+    fi
+    exit 0
+}
+
+trap cleanup SIGTERM SIGINT
+
 S21_IP=$(bashio::config 's21_ip')
 S21_PORT=$(bashio::config 's21_port')
 S21_SLAVE_ID=$(bashio::config 's21_slave_id')
@@ -65,10 +87,6 @@ bashio::log.info "Web-Port: $PORT (fest, Ingress-kompatibel)"
 # Update/Neuerstellen des Containers gelöscht (Ursache für Datenverlust).
 bashio::log.info "Initialisiere PostgreSQL Datenbank..."
 
-PG_BASE="/data/postgresql"
-PG_DATA="$PG_BASE/data"
-PG_LOG="$PG_DATA/server.log"
-
 mkdir -p "$PG_DATA"
 mkdir -p /run/postgresql
 chown -R postgres:postgres "$PG_BASE"
@@ -77,30 +95,51 @@ chown postgres:postgres /run/postgresql
 # Only run initdb if database was never initialized
 if [ ! -f "$PG_DATA/PG_VERSION" ]; then
     bashio::log.info "Erstelle neue Datenbank..."
-    su - postgres -c "initdb -D $PG_DATA"
+    su - postgres -c "initdb -D '$PG_DATA'"
 fi
 
 # Add trust rule only if not already present
 if ! grep -q "127.0.0.1/32 trust" "$PG_DATA/pg_hba.conf" 2>/dev/null; then
-    su - postgres -c "echo 'host all all 127.0.0.1/32 trust' >> $PG_DATA/pg_hba.conf"
+    su - postgres -c "echo 'host all all 127.0.0.1/32 trust' >> '$PG_DATA/pg_hba.conf'"
 fi
 
-# Start PostgreSQL — log inside data dir (postgres-owned)
-if ! su - postgres -c "pg_ctl -D $PG_DATA -l $PG_LOG start"; then
+# Remove stale postmaster.pid left behind by a previous unclean stop (e.g. exit 137)
+if [ -f "$PG_DATA/postmaster.pid" ] && ! pgrep -x postgres >/dev/null 2>&1; then
+    bashio::log.warning "Verwaiste postmaster.pid gefunden – bereinige vor PostgreSQL-Start..."
+    rm -f "$PG_DATA/postmaster.pid"
+fi
+
+# Start PostgreSQL — log inside data dir (postgres-owned) and wait until ready
+if ! su - postgres -c "pg_ctl -D '$PG_DATA' -l '$PG_LOG' -w start"; then
     bashio::log.error "PostgreSQL konnte nicht gestartet werden. Log:"
     cat "$PG_LOG" 2>/dev/null || echo "(kein Log vorhanden)"
     exit 1
 fi
+PG_STARTED="1"
 
-sleep 2
 su - postgres -c "psql -c \"CREATE USER ${DB_USER} WITH PASSWORD '${DB_PASS}';\" 2>/dev/null || true"
 su - postgres -c "psql -c \"CREATE DATABASE ${DB_NAME} OWNER ${DB_USER};\" 2>/dev/null || true"
 
 # === Schema ===
-bashio::log.info "Pushe Datenbank Schema..."
 cd /app
-npm run db:push
+SCHEMA_HASH=$(sha256sum /app/shared/schema.ts /app/drizzle.config.ts | sha256sum | awk '{print $1}')
+SCHEMA_STAMP="/data/.schema-hash"
+if [ ! -f "$SCHEMA_STAMP" ] || [ "$(cat "$SCHEMA_STAMP" 2>/dev/null)" != "$SCHEMA_HASH" ]; then
+    bashio::log.info "Pushe Datenbank Schema..."
+    npm run db:push
+    echo "$SCHEMA_HASH" > "$SCHEMA_STAMP"
+else
+    bashio::log.info "Datenbank Schema unverändert, überspringe db:push."
+fi
 
 # === App ===
 bashio::log.info "Starte Web-Anwendung..."
-npm run start
+node dist/index.cjs &
+APP_PID=$!
+set +e
+wait "$APP_PID"
+EXIT_CODE=$?
+if [ "$PG_STARTED" = "1" ]; then
+    su - postgres -c "pg_ctl -D '$PG_DATA' -m fast stop" 2>/dev/null || true
+fi
+exit "$EXIT_CODE"

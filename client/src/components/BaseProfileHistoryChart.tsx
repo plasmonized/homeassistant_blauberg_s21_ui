@@ -97,13 +97,20 @@ export function BaseProfileHistoryChart({ deviceId, windowEnd, comparisonTime: r
     );
   }
 
+  const fanIsPercent = data?.currentSettings?.fanControlMode === "percent"
+    || points.some((point) => point.fanSpeed !== null && point.fanSpeed > 3);
+  const effectiveSeries = SERIES.map((series) =>
+    series.key === "fanSpeed" && fanIsPercent
+      ? { ...series, label: "Lüfterleistung", unit: "%" }
+      : series
+  );
   const sourceEntries = [
     ["Raum", data.sources.indoorTemp],
     ["Außen", data.sources.outdoorTemp],
     ["CO₂", data.sources.co2],
     ["Feuchte", data.sources.humidity],
   ] as const;
-  const activeSeries = SERIES.filter((series) =>
+  const activeSeries = effectiveSeries.filter((series) =>
     points.some((point) => point[series.key] !== null)
   );
 
@@ -179,7 +186,15 @@ export function BaseProfileHistoryChart({ deviceId, windowEnd, comparisonTime: r
           <YAxis yAxisId="co2" orientation="left" width={42} domain={["auto", "auto"]} tick={AXIS_TICK} tickFormatter={(value) => `${value}`} />
           <YAxis yAxisId="temp" orientation="right" width={36} domain={["auto", "auto"]} tick={AXIS_TICK} tickFormatter={(value) => `${value}°`} />
           <YAxis yAxisId="humidity" orientation="right" width={36} domain={["auto", "auto"]} tick={AXIS_TICK} tickFormatter={(value) => `${value}%`} hide={!showReferences} />
-          <YAxis yAxisId="fan" orientation="right" width={36} domain={[-0.25, 3.25]} ticks={[0, 1, 2, 3]} tick={AXIS_TICK} hide />
+          <YAxis
+            yAxisId="fan"
+            orientation="right"
+            width={36}
+            domain={fanIsPercent ? [0, 100] : [-0.25, 3.25]}
+            ticks={fanIsPercent ? [0, 25, 50, 75, 100] : [0, 1, 2, 3]}
+            tick={AXIS_TICK}
+            hide
+          />
           {activeSeries.map((series) => (
             <Line
               key={series.key}
@@ -214,7 +229,7 @@ export function BaseProfileHistoryChart({ deviceId, windowEnd, comparisonTime: r
         </LineChart>
       </ResponsiveContainer>
       {comparisonTime !== null && (
-        <HistoryComparisonReadout time={comparisonTime} readings={SERIES.map(series => {
+        <HistoryComparisonReadout time={comparisonTime} readings={effectiveSeries.map(series => {
           const point = nearestHistoryPoint(recordedPoints, comparisonTime);
           return { ...series, value: point?.[series.key], measuredAt: point?.t };
         })} />
@@ -223,7 +238,10 @@ export function BaseProfileHistoryChart({ deviceId, windowEnd, comparisonTime: r
         {sourceEntries.map(([label, source]) => (
           <SourceNote key={label} label={label} source={[source.label, source.source].filter(Boolean).join(" · ") || "nicht konfiguriert"} />
         ))}
-        <span className="basis-full pt-0.5 opacity-75">Quellen zeigen die aktuelle Konfiguration; frühere Quellen können abweichen. Fan = gemessene Stufe 0–3.</span>
+        <span className="basis-full pt-0.5 opacity-75">
+          Quellen zeigen die aktuelle Konfiguration; frühere Quellen können abweichen.{" "}
+          {fanIsPercent ? "Fan = gemessene Leistung 0–100 %." : "Fan = gemessene Stufe 0–3."}
+        </span>
       </div>
     </div>
   );

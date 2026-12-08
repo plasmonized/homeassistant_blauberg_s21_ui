@@ -1,3 +1,5 @@
+import type { FanControlMode } from "./fan-speed";
+
 // Current configuration only; these values are not historical snapshots.
 export interface BaseProfileReferenceSettings {
   roomSetpoint: number;
@@ -7,4 +9,5 @@ export interface BaseProfileReferenceSettings {
   humidityControlEnabled: boolean;
   humiditySetpoint: number;
   humidityBoostThreshold: number;
+  fanControlMode?: FanControlMode;
 }

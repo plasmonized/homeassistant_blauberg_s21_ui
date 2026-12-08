@@ -5,7 +5,7 @@ from homeassistant.components.number import NumberEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.const import UnitOfTemperature
+from homeassistant.const import UnitOfTemperature, PERCENTAGE
 
 async def async_setup_entry(
     hass: HomeAssistant,
@@ -15,6 +15,7 @@ async def async_setup_entry(
     """Set up the Blauberg S21 numbers."""
     async_add_entities([
         BlaubergNumber("Fan Speed", 2, 1, 3, None, 1, 1),
+        BlaubergNumber("Manual Fan Speed", 17, 30, 100, PERCENTAGE, 1, 50),
         BlaubergNumber("Temperature Setpoint", 44, 15, 30, UnitOfTemperature.CELSIUS, 1, 20),
     ])
 

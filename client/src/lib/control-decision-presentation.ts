@@ -15,6 +15,10 @@ function actualFanNumber(fanLevel: string | null): number | null {
   return Number.isFinite(value) ? value : null;
 }
 
+function actualFanIsPercent(fanLevel: string | null): boolean {
+  return Boolean(fanLevel && fanLevel.includes("%"));
+}
+
 export function presentControlDecision(
   decision: ControlDecision | null | undefined,
   staleAfterMs: number,
@@ -46,8 +50,11 @@ export function presentControlDecision(
       actualMismatch = actual.power === null ? null : actual.power !== "off";
     } else if (decision.effectiveValue !== null) {
       const fanNumber = actualFanNumber(actual.fanLevel);
+      const decisionIsPercent = decision.fanUnit === "percent";
+      const actualIsPercent = actualFanIsPercent(actual.fanLevel);
       actualMismatch = actual.power === "off" ? true
-        : actual.power === null || fanNumber === null ? null : fanNumber !== decision.effectiveValue;
+        : actual.power === null || fanNumber === null ? null
+        : (decisionIsPercent !== actualIsPercent || fanNumber !== decision.effectiveValue);
     }
   }
 

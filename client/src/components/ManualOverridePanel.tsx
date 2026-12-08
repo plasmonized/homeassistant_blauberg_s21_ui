@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { AlertCircle, Clock3, RotateCcw } from "lucide-react";
 import type { ManualOverrideStatus } from "@shared/manual-override";
+import { formatFanValue } from "@shared/fan-speed";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -75,7 +76,19 @@ export function ManualOverridePanel({
     || hardwareObservationAge > 90_000
   );
   const actualStageNumber = actualFanStage === null ? Number.NaN : Number.parseFloat(actualFanStage.trim());
-  const appBoostStageConfirmed = isDeviceConnected && actualStageNumber === 3;
+  const actualIsPercent = Boolean(actualFanStage && actualFanStage.includes("%"));
+  const appBoostStageConfirmed = isDeviceConnected && !actualIsPercent && actualStageNumber === 3;
+  const manualMode = status?.manualMode ?? "stages";
+  const manualTargetLabel = manualMode === "percent" && status?.manualPercent != null
+    ? formatFanValue(status.manualPercent, "percent")
+    : status?.manualStage != null
+      ? formatFanValue(status.manualStage, "stages")
+      : null;
+  const manualTargetConfirmed = isDeviceConnected && (
+    manualMode === "percent"
+      ? actualIsPercent && status?.manualPercent != null && actualStageNumber === status.manualPercent
+      : !actualIsPercent && status?.manualStage != null && actualStageNumber === status.manualStage
+  );
   const canStartBoost = Boolean(
     isDeviceConnected
     && status
@@ -236,16 +249,18 @@ export function ManualOverridePanel({
                 <>
                   <p className="text-xs font-medium">
                     Manueller Eingriff aktiv · Quelle: {status.source ? sourceLabels[status.source] : "unbekannt"}
-                    {status.manualStage !== null && ` · Stufe ${status.manualStage}`}
+                    {manualTargetLabel && ` · ${manualTargetLabel}`}
                   </p>
                   <p className="mt-1 text-[11px] text-muted-foreground">
                     {manualRemaining === null
                       ? "Verbleibende Zeit nicht bekannt."
                       : `Noch etwa ${minutesLabel(manualRemaining)}.`}
                   </p>
-                  {(!isDeviceConnected || actualStageNumber !== status.manualStage) && (
+                  {!manualTargetConfirmed && (
                     <p className="mt-1 text-[11px] text-amber-700 dark:text-amber-300" role="status">
-                      Die angeforderte manuelle Stufe ist am Gerät noch nicht bestätigt.
+                      {manualMode === "percent"
+                        ? "Die angeforderte manuelle Lüfterleistung ist am Gerät noch nicht bestätigt."
+                        : "Die angeforderte manuelle Stufe ist am Gerät noch nicht bestätigt."}
                     </p>
                   )}
                 </>
@@ -266,7 +281,7 @@ export function ManualOverridePanel({
                 <>
                   <p className="mt-1 text-xs font-medium">
                     Quelle: {status.source ? sourceLabels[status.source] : "unbekannt"}
-                    {status.manualStage !== null && ` · Stufe ${status.manualStage}`}
+                    {manualTargetLabel && ` · ${manualTargetLabel}`}
                     {manualRemaining !== null && ` · noch etwa ${minutesLabel(manualRemaining)}`}
                   </p>
                 </>

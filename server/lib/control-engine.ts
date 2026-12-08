@@ -87,9 +87,12 @@ function clampFanSpeed(value: number): number {
 
 // === CONTROL SCHEMA IMPLEMENTATIONS ===
 
+import type { FanControlMode } from "@shared/fan-speed";
+
 export interface ControlResult {
   actionType: string;
   value: number;
+  fanUnit?: FanControlMode; // Standard: "stages" (1–3); optional "percent" (Min–Max %)
   reason: string;
   mode?: number;          // optionaler Betriebsmodus (0=Lüftung, 1=Heizung, 2=Kühlung, 3=Auto)
   setpointTemp?: number;  // optionaler Raum-Sollwert (°C) für das Heizregister
