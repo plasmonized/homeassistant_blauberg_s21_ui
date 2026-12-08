@@ -21,6 +21,7 @@ import { bucketBaseHistory, describeBaseSources, currentBaseReferenceSettings } 
 import { deviceConnectionSchema } from "@shared/device-connection";
 import { saveDeviceConnection, ConnectionChangeBusy } from "./lib/device-connection";
 import { probeDeviceConnection } from "./lib/connection-probe";
+import { encodeRegisterValue, repairUnsignedInt16Value } from "./lib/modbus-value";
 
 export async function registerRoutes(
   httpServer: Server,
@@ -30,6 +31,16 @@ export async function registerRoutes(
   // Bring every device's register map in line with the real S21 hardware
   // BEFORE the automation engine starts polling/writing.
   await reconcileAllS21Devices();
+  try {
+    const repaired = await storage.repairUnsignedInt16Data();
+    if (repaired.updatedReadings > 0 || repaired.updatedRegisters > 0) {
+      console.log(
+        `[S21] Repaired unsigned int16 values: ${repaired.updatedReadings} sensor readings, ${repaired.updatedRegisters} registers`
+      );
+    }
+  } catch (err) {
+    console.error("[S21] Failed to repair unsigned int16 history:", err);
+  }
   await loadMqttSettings();
   await loadManualOverrides();
 
@@ -194,9 +205,7 @@ export async function registerRoutes(
           valToPush = Math.max(1, Math.min(3, Math.round(valToPush)));
           value = valToPush;
         }
-        if (register.scale && register.scale !== 1) {
-            valToPush = valToPush * register.scale;
-        }
+        valToPush = encodeRegisterValue(valToPush, register.dataType, register.scale);
         await withModbusWriteContext({
           afterWrite: register.name === "Fan Speed"
             ? () => manualOverrides.manual(device.id, Number(value), "app") : undefined,
@@ -736,7 +745,11 @@ export async function registerRoutes(
   app.get('/api/devices/:id/sensor-history', async (req, res) => {
     const deviceId = Number(req.params.id);
     const hours = Math.min(48, Math.max(1, Number(req.query.hours) || 48));
-    const rows = await storage.getSensorHistory(deviceId, hours);
+    const [rows, deviceRegisters] = await Promise.all([
+      storage.getSensorHistory(deviceId, hours),
+      storage.getRegisters(deviceId),
+    ]);
+    const registerById = new Map(deviceRegisters.map((r) => [r.id, r]));
 
     // Downsample to 5-minute buckets so large datasets don't overwhelm the client
     const buckets = new Map<string, Map<number, { sum: number; count: number }>>();
@@ -750,7 +763,8 @@ export async function registerRoutes(
       const inner = buckets.get(key)!;
       if (!inner.has(row.registerId)) inner.set(row.registerId, { sum: 0, count: 0 });
       const entry = inner.get(row.registerId)!;
-      entry.sum += row.value;
+      const reg = registerById.get(row.registerId);
+      entry.sum += repairUnsignedInt16Value(row.value, reg?.dataType, reg?.scale);
       entry.count += 1;
     }
 

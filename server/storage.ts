@@ -33,7 +33,8 @@ import {
   type SensorReading,
   type InsertSensorReading,
 } from "@shared/schema";
-import { eq, ne, and, desc, lt, gte, sql, not, like } from "drizzle-orm";
+import { eq, ne, and, desc, lt, lte, gte, sql, not, like } from "drizzle-orm";
+import { repairUnsignedInt16Value } from "./lib/modbus-value";
 
 export interface IStorage {
   // Devices
@@ -86,6 +87,7 @@ export interface IStorage {
   addSensorReadings(readings: InsertSensorReading[]): Promise<void>;
   getSensorHistory(deviceId: number, hours?: number): Promise<{ registerId: number; value: number; recordedAt: Date }[]>;
   pruneOldSensorReadings(olderThanHours?: number): Promise<void>;
+  repairUnsignedInt16Data(): Promise<{ updatedReadings: number; updatedRegisters: number }>;
   addBaseProfileReading(reading: InsertBaseProfileReading): Promise<void>;
   getBaseProfileHistory(deviceId: number, profileId: number, hours?: number): Promise<BaseProfileReading[]>;
   pruneOldBaseProfileReadings(olderThanHours?: number): Promise<void>;
@@ -351,6 +353,59 @@ export class DatabaseStorage implements IStorage {
   async pruneOldSensorReadings(olderThanHours = 50): Promise<void> {
     const cutoff = new Date(Date.now() - olderThanHours * 60 * 60 * 1000);
     await db.delete(sensorReadings).where(lt(sensorReadings.recordedAt, cutoff));
+  }
+
+  async repairUnsignedInt16Data(): Promise<{ updatedReadings: number; updatedRegisters: number }> {
+    const signedRegisters = await db
+      .select({
+        id: registers.id,
+        dataType: registers.dataType,
+        scale: registers.scale,
+        lastValue: registers.lastValue,
+      })
+      .from(registers)
+      .where(eq(registers.dataType, "int16"));
+
+    let updatedReadings = 0;
+    let updatedRegisters = 0;
+
+    for (const reg of signedRegisters) {
+      const effectiveScale = reg.scale && reg.scale > 0 ? reg.scale : 1;
+      const minCorrupt = 0x8000 / effectiveScale;
+      const maxCorrupt = 0xffff / effectiveScale;
+      const offset = 0x10000 / effectiveScale;
+
+      const repairedRows = await db
+        .update(sensorReadings)
+        .set({
+          value: sql`ROUND(((${sensorReadings.value} - ${offset}) * ${effectiveScale})::numeric)::double precision / ${effectiveScale}`,
+        })
+        .where(
+          and(
+            eq(sensorReadings.registerId, reg.id),
+            gte(sensorReadings.value, minCorrupt),
+            lte(sensorReadings.value, maxCorrupt),
+          ),
+        )
+        .returning({ id: sensorReadings.id });
+      updatedReadings += repairedRows.length;
+
+      if (reg.lastValue !== null && reg.lastValue !== undefined && String(reg.lastValue).trim() !== "") {
+        const parsed = Number(reg.lastValue);
+        if (Number.isFinite(parsed)) {
+          const repaired = repairUnsignedInt16Value(parsed, reg.dataType, reg.scale);
+          if (repaired !== parsed) {
+            await db
+              .update(registers)
+              .set({ lastValue: String(repaired) })
+              .where(eq(registers.id, reg.id));
+            updatedRegisters += 1;
+          }
+        }
+      }
+    }
+
+    return { updatedReadings, updatedRegisters };
   }
 
   async addBaseProfileReading(reading: InsertBaseProfileReading): Promise<void> {

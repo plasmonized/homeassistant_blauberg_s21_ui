@@ -1,6 +1,7 @@
 import { storage } from "../storage";
 import { getModbusClient, closeConnection, isModbusTargetCurrent } from "./modbus";
 import { manualOverrides } from "./manual-override";
+import { decodeRegisterValue } from "./modbus-value";
 
 // Per-request timeout: if a single Modbus register read does not resolve
 // within this many milliseconds it is aborted and counted as a failure.
@@ -77,11 +78,7 @@ export async function pollDeviceRegisters(
           value = body.values?.[0] ? 1 : 0;
         }
 
-        if (reg.dataType === "bool") {
-          value = !!value;
-        } else if (reg.scale && reg.scale !== 1) {
-          value = value / reg.scale;
-        }
+        value = decodeRegisterValue(value, reg.dataType, reg.scale);
 
         if (!isModbusTargetCurrent(device.id, device.ip, device.port, device.slaveId)) {
           return { success: false, message: "Verbindungswechsel – veralteter Poll verworfen" };
