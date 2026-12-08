@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.16
+
+- **Minusgrade bei Temperatursensoren korrigiert:** Vorzeichenbehaftete 16-Bit-Temperaturregister der S21 (Außen-, Zu-, Ab- und Fortluft) werden unter 0 °C jetzt korrekt als negative Temperaturen ausgewertet statt als ~6553 °C. Damit stimmen Übersicht, beide 48-Stunden-Diagramme, MQTT und das Grundprofil auch bei Frost.
+- **Bestehenden Temperaturverlauf automatisch repariert:** Bereits gespeicherte 6553-°C-Ausreißer in Verlaufsdaten und aktuellen Registerwerten werden beim Start automatisch auf die echten Minusgrade zurückgerechnet.
+
 ## 0.3.15
 
 - **GitHub-Build korrigiert:** Interne Replit-Downloadadressen in der Lockdatei durch öffentliche npm-Adressen ersetzt, ohne Paketversionen oder Prüfsummen zu ändern. Die Release-Prüfung verhindert künftig interne Paketverweise; die Checkout-Aktion nutzt Node 24.
