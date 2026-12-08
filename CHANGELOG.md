@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0
 
 - **Prozentuale Lüftersteuerung:** Prozentmodus als optionale Alternative zu den drei Lüfterstufen ergänzt. Manuelle Steuerung über App und MQTT sowie das Grundprofil unterstützen Prozentwerte, begrenzt auf die vom Gerät gemeldeten Mindest- und Höchstwerte. Die bisherige Stufensteuerung bleibt Standard; 0 % schaltet die Anlage nicht ab.
 - **Lüfterwerte direkt in der Übersicht:** Gemessene Zu- und Abluftleistung werden in Prozent neben der aktiven Lüftersteuerung angezeigt.
