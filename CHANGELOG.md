@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Prozentuale Lüftersteuerung:** Prozentmodus als optionale Alternative zu den drei Lüfterstufen ergänzt. Manuelle Steuerung über App und MQTT sowie das Grundprofil unterstützen Prozentwerte, begrenzt auf die vom Gerät gemeldeten Mindest- und Höchstwerte. Die bisherige Stufensteuerung bleibt Standard; 0 % schaltet die Anlage nicht ab.
+- **Lüfterwerte direkt in der Übersicht:** Gemessene Zu- und Abluftleistung werden in Prozent neben der aktiven Lüftersteuerung angezeigt.
+- **Sauberer Add-on-Stopp:** SIGTERM und SIGINT werden an die Anwendung weitergereicht; Automatik, MQTT, HTTP-Server und PostgreSQL werden beim Beenden geordnet gestoppt. PostgreSQL wartet beim Start auf Bereitschaft, verwaiste Prozessdateien werden bereinigt und unveränderte Datenbankschemata nicht erneut gepusht.
+- **Prozentsteuerung abgesichert:** Automatisierte MQTT-/Modbus-Integrationstests prüfen die Begrenzung auf die Geräte-Mindestleistung, die Schreibreihenfolge von HR 17 vor HR 2 = 255, das Unterdrücken des internen 255-Sentinelwerts als Stufenstatus und die Rückkehr zu einer normalen Lüfterstufe.
+
 ## 0.3.16
 
 - **Minusgrade bei Temperatursensoren korrigiert:** Vorzeichenbehaftete 16-Bit-Temperaturregister der S21 (Außen-, Zu-, Ab- und Fortluft) werden unter 0 °C jetzt korrekt als negative Temperaturen ausgewertet statt als ~6553 °C. Damit stimmen Übersicht, beide 48-Stunden-Diagramme, MQTT und das Grundprofil auch bei Frost.
