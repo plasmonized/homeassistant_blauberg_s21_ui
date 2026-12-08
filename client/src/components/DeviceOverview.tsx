@@ -6,7 +6,7 @@ import type { ControlDecision } from "@shared/control-decision";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
-import { deriveDeviceOverviewStatus } from "@/lib/device-overview-status";
+import { deriveDeviceOverviewStatus, formatActualFanSpeed } from "@/lib/device-overview-status";
 import { presentControlDecision } from "@/lib/control-decision-presentation";
 import { useControlDecision } from "@/hooks/use-control-decision";
 import { useManualOverride } from "@/hooks/use-manual-override";
@@ -36,10 +36,15 @@ export function DeviceOverview({
     const timer = window.setInterval(() => setNow(Date.now()), 10_000);
     return () => window.clearInterval(timer);
   }, []);
-  const status = deriveDeviceOverviewStatus(registers, Boolean(device.isConnected));
-  const hasFilterAlert = status.filter.condition === "blocked";
   const decisionQuery = useControlDecision(device.id);
   const manualOverride = useManualOverride(device.id);
+  const staleAfterMs = decisionQuery.data?.staleAfterMs ?? 90_000;
+  const status = deriveDeviceOverviewStatus(registers, Boolean(device.isConnected), {
+    now,
+    staleAfterMs,
+  });
+  const actualFanSpeedText = formatActualFanSpeed(status.actualFanSpeed);
+  const hasFilterAlert = status.filter.condition === "blocked";
   const manualStatus = manualOverride.query.data;
   const manualDeadlineExpired = manualStatus?.manualUntil !== null
     && manualStatus?.manualUntil !== undefined
@@ -52,7 +57,7 @@ export function DeviceOverview({
   const decision = decisionQuery.data?.decision ?? null;
   const decisionPresentation = presentControlDecision(
     decision,
-    decisionQuery.data?.staleAfterMs ?? 90_000,
+    staleAfterMs,
     now,
     Boolean(device.isConnected),
     status,
@@ -132,6 +137,9 @@ export function DeviceOverview({
                 <StatusValue
                   label={status.fanMode === "percent" ? "Lüfterleistung" : "Lüfterstufe"}
                   value={status.fanLevel ?? "Keine Daten"}
+                  detail={actualFanSpeedText?.compact}
+                  detailTitle={actualFanSpeedText?.full}
+                  detailTestId="overview-actual-fan-speed"
                   icon={<Fan className="h-3.5 w-3.5" />}
                 />
                 <StatusValue label="Modus" value={status.mode ?? "Keine Daten"} />
@@ -338,11 +346,17 @@ function DecisionDetails({
 function StatusValue({
   label,
   value,
+  detail,
+  detailTitle,
+  detailTestId,
   icon,
   tone = "default",
 }: {
   label: string;
   value: string;
+  detail?: string;
+  detailTitle?: string;
+  detailTestId?: string;
   icon?: ReactNode;
   tone?: "default" | "warning";
 }) {
@@ -353,6 +367,15 @@ function StatusValue({
         {icon}
         <span className="truncate">{value}</span>
       </p>
+      {detail && (
+        <p
+          className="mt-0.5 truncate text-[11px] tabular-nums text-muted-foreground"
+          title={detailTitle ?? detail}
+          data-testid={detailTestId}
+        >
+          {detail}
+        </p>
+      )}
     </div>
   );
 }
